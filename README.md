@@ -1,391 +1,114 @@
-# 🐦 birdseed
+# xMarks
 
-[![Tests](https://github.com/kirozeng/birdseed/actions/workflows/test.yml/badge.svg)](https://github.com/kirozeng/birdseed/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+## 项目简介
 
-Sync your X (Twitter) bookmarks to Obsidian. Locally, incrementally, with AI.
+xMarks 基于 [birdseed](https://github.com/kirozeng/birdseed) 改造，将自己的 X（Twitter）收藏增量同步为 Obsidian 本地 Markdown 笔记，图片也保存在本地。不需要 AI API Key。
 
-```
-bookmarks → GraphQL API → AI enrichment → Obsidian Markdown
-```
+## 相比 birdseed 的核心提升
 
-## Why birdseed?
+- **保留富文本和原文图文顺序**：按 Obsidian Web Clipper 的阅读体验整理版面。直接读取 X Article 的 Draft.js `article.content_state`，按 UTF-16 准确定位 Emoji 前后的格式，还原标题（`#`、`##`、`###` 等）、**加粗**、斜体、删除线、行内代码、有序与无序列表、引用和超链接，也保留 `plain_text` 会丢失的 `MARKDOWN` 提示词及代码块、`TWEET` 嵌入推文。封面置顶，正文图片和图注（`caption`）留在原位，长线程（Thread）的配图跟随各条推文，引用推文的配图留在引用块内。
+- **本地附件可随笔记备份**：图片和视频封面按阅读顺序保存到 `100-Attachments/images/YYYY-MM/`，优先请求原图（`:orig` 对应的 `name=orig`），失败时回退到原链接。文件名为 `{noteFileName}-{YYYYMMDD-HHmm}[ 序号].{ext}`，笔记通过 `![[filename]]` 引用。视频仅保留封面和链接，不下载 MP4，避免大视频文件进入 Git 备份。
+- **按发布时间筛选，并兼容手动剪藏**：默认按上海时间保留最近 180 天发布的内容，不设条数上限。日常同步连续遇到已同步收藏时提前停止（`--stop-after-seen`）。同步记录和笔记目录中的 `tweet_id`、`source`、`tweet_url` 都用于去重，已用 Obsidian Web Clipper 剪藏的同一条推文不会重复写入。
+- **遇到网络波动可重试，写入进度可恢复**：`XClient` 对临时网络或 SSL 错误，以及 HTTP 429、5xx 退避重试。选出待同步收藏后，逐条补齐内容、完整写入笔记，并立即更新 `state.json`。单条 `TweetDetail` 取不到时保留原推正文并继续；登录失效时停止。已有完整正文的 X Article 不额外抓取外链正文。
+- **兼容 macOS，支持每日自动同步**：文件名过滤可能触发 APFS `Errno 92` 的增补字符和未分配 Unicode 码位，不改变笔记的 `title` 属性或正文。新建 Markdown 文件使用 `0644` 权限。提供独立 Chrome 登录、2 MiB 日志轮转、`launchd` 定时模板和失败通知。
+- **笔记属性固定，不依赖 AI**：笔记开头的 YAML 属性（frontmatter）记录标题、原文链接、作者、推文 ID、发布时间、同步时间和互动计数，固定添加 `x`、`Twitter`、`bookmark` 三个标签。不调用 AI 生成摘要、翻译或标签。
 
-- **No browser automation** — Uses X's internal GraphQL API, not Playwright/Selenium scraping
-- **X Articles supported** — Full plain text for long-form posts (not just a t.co link)
-- **AI enrichment** — Auto-summary, topic tags, and optional translation (Gemini or Claude)
-- **Incremental** — Only syncs new bookmarks, tracks what's been processed
-- **Local & private** — Your data stays on your machine, no third-party services
-- **Zero config to start** — Just log in and run
+## 快速开始
 
-## Quick Start
+需要 Python 3.9 或更新版本，以及 Google Chrome 或 Chromium。以下命令适用于 macOS 和 Linux：
 
-### 1. Install
-
-```bash
-git clone https://github.com/kirozeng/birdseed.git
-cd birdseed
-
-# Recommended editable install with login + article extraction support
+```sh
+git clone https://github.com/aflypigpig/xmarks.git
+cd xmarks
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[login,article]"
-python -m playwright install chromium
-
-# Minimal install if you only use --cookie / BIRDSEED_COOKIE
-python -m pip install -e .
+.venv/bin/python -m pip install '.[login]'
+test -f data/config.json || cp config.example.json data/config.json
 ```
 
-### 2. Authenticate with X
+在 `data/config.json` 中把 `vault_dir` 改为你的 Obsidian 仓库根目录。未指定时使用 `~/Documents/Obsidian Vault`。`output_dir` 默认为 `00-raw/Clippings`，相对路径以 Obsidian 仓库为准，也支持绝对路径。`proxy` 留空时使用 `HTTP_PROXY`、`HTTPS_PROXY` 等环境变量，未设置则直连。
 
-**Option A: Browser login (recommended for first time)**
-```bash
-birdseed-login
-```
-Opens Chrome. Log in to X manually (Google SSO, MFA all supported).
-Press Enter after your bookmarks page loads. Done — cookies saved locally.
-
-You can also run `python3 login.py` directly from the repo.
-
-**Option B: Cookie string (no Chrome needed)**
-```bash
-# Copy cookie from browser DevTools → Network → any request → Headers → Cookie
-birdseed --cookie "ct0=xxx; auth_token=xxx"
-
-# Or set as environment variable
-export BIRDSEED_COOKIE="ct0=xxx; auth_token=xxx"
-birdseed
+```sh
+./scripts/login.sh
 ```
 
-### 3. Sync
+在单独打开的 Chrome 窗口登录 X。看到收藏页后，回到终端按回车。登录凭据保存在本机的 `data/storage_state.json`，请勿分享。若 Chrome 未被找到，可用 `CHROME_BIN` 指定浏览器程序的绝对路径。
 
-```bash
-# First sync — fetches up to 200 bookmarks
-birdseed
+## 手动同步
 
-# With verbose logging
-birdseed -v
-
-# Custom output directory
-birdseed --output-dir ~/my-obsidian-vault/X-Bookmarks
-
-# Limit how many to fetch
-birdseed --limit 50
+```sh
+.venv/bin/xmarks
+.venv/bin/xmarks --full-scan --since-days 30
 ```
 
-If you have not installed the entry points, use `python3 sync.py` from the repo.
+若希望将输出写入日志，用脚本代替上述命令：
 
-That's it. Open the output folder in Obsidian.
-
-## What You Get
-
-Each bookmark becomes a Markdown note, named by post date + cleaned title:
-
-```
-2026-03-25-How-To-Make-Obsidian-Beautiful.md
-2026-03-26-Building-a-Personal-Knowledge-Base-with-LLM.md
+```sh
+./scripts/run-sync.sh
 ```
 
-With rich frontmatter:
+脚本将同步结果写入 `logs/sync.log`，运行前若日志超过 2 MiB，会将旧日志移到 `logs/sync.log.1`。直接运行 `xmarks` 则在终端显示结果。`fetched` 是截至停止位置检查的收藏数，`skipped_seen` 只统计日期范围内的重复收藏，`wrote` 是本次新写入的笔记数。
 
-```yaml
----
-source: x-bookmarks
-author: "@jameesy"
-author_name: "James Bedford"
-tweet_id: "2036795753096421843"
-tweet_url: "https://x.com/jameesy/status/2036795753096421843"
-date: 2026-03-25
-title: "How To Make Obsidian Beautiful"
-likes: 1517
-retweets: 97
-replies: 24
-tags: [x-bookmark, Productivity, Tutorial, Open Source]
----
+| 参数 | 用途 |
+| --- | --- |
+| `--since-days N` | 按上海时间的发布日期筛选，默认最近 180 天，含起始日期。`0` 不按日期筛选。 |
+| `--limit N` | 最多检查 N 条收藏，默认 `0`，不限条数。 |
+| `--max-pages N` | 最多翻 N 页，默认 100 页。 |
+| `--stop-after-seen N` | 连续遇到 N 条已同步收藏时提前停止，默认 5。`0` 禁用。 |
+| `--stop-after-old N` | 连续遇到 N 条日期过早的收藏时停止，默认 `0`，不启用。X 按收藏时间而非发布时间排序，启用后可能漏掉近期发布的推文。 |
+| `--full-scan` | 关闭上述两种提前停止条件，仍按日期筛选、去重并遵守条数与分页上限。首次补齐或排查漏同步时可用。 |
+| `--fetch-articles` / `--no-fetch-articles` | 启用或关闭外部网页正文提取，默认启用，不影响 X Article。 |
+| `--download-media` / `--no-download-media` | 启用或关闭图片和视频封面下载，默认启用。 |
+| `--vault-dir PATH` / `--output-dir PATH` | 临时覆盖 Obsidian 仓库位置或笔记目录。 |
+| `--generate-moc` | 在笔记目录生成按月分组的 `X Bookmarks Index.md`，默认不生成。 |
+| `--no-notify` | 关闭 macOS 失败通知。 |
+| `--verbose` / `-v` | 显示诊断信息。 |
+| `--cookie COOKIE` | 手动提供登录 Cookie。建议使用独立浏览器登录，以免凭据留在命令历史中。 |
+| `--no-delay` | 关闭请求间等待与重试延迟，仅供测试。 |
+| `--help` / `-h` | 查看完整帮助。 |
 
-> **Summary:** AI-generated summary here...
+## macOS 每日 13:45 同步
 
-Full article content...
+完成登录并确认手动同步成功后，将 [定时模板](launchd/com.xmarks.sync.plist.example) 复制到用户的 `LaunchAgents` 目录：
 
----
-
-**Chinese Translation:** (auto-translated for English content)
-
----
-
-❤️ 1517 🔁 97 💬 24
+```sh
+mkdir -p logs "$HOME/Library/LaunchAgents"
+cp launchd/com.xmarks.sync.plist.example "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
 ```
 
-Plus:
-- 📸 Local images in `media/` folder
-- 📑 Auto-generated `X Bookmarks Index.md` (MOC grouped by month)
-- 🎥 Video URLs extracted
-- 💬 Quote tweets rendered
+编辑复制后的文件，将脚本和两处日志路径中的 `/path/to/xMarks` 替换为 `pwd` 显示的项目绝对路径，再检查并启用：
 
-## AI Enrichment (Optional)
-
-Set one of these environment variables to enable AI features:
-
-```bash
-# Gemini (recommended, has free tier)
-export GEMINI_API_KEY="your-key"
-
-# Or Claude
-export ANTHROPIC_API_KEY="your-key"
+```sh
+plutil -lint "$HOME/Library/LaunchAgents/com.xmarks.sync.plist" &&
+  launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
 ```
 
-| Feature | Without AI | With AI |
-|---------|-----------|---------|
-| Summary | ❌ | ✅ 3-5 sentence summary |
-| Tags | `[x-bookmark]` only | ✅ Auto-classified (AI, Design, etc.) |
-| Translation | ❌ | ✅ English → Chinese (configurable) |
+每天 13:45 按 Mac 本地时间运行。定时任务通常不继承终端的代理设置，需要代理时，请在 `data/config.json` 中设置 `proxy`。同步日志见 `logs/sync.log`，脚本未能启动时查看 `logs/launchd.err.log`。
 
-birdseed works perfectly fine without AI — you just won't get summaries, smart tags, or translations.
+卸载定时任务不会删除笔记和附件：
 
-## All Options
-
-```bash
-birdseed --help
+```sh
+launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
+rm "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
 ```
 
-| Flag | Description |
-|------|-------------|
-| `--cookie STRING` | X cookie string (alternative to login.py) |
-| `--output-dir PATH` | Output directory (default: `~/birdseed-output`) |
-| `--language en\|zh` | Output language for AI & labels (default: `en`) |
-| `--limit N` | Max bookmarks to fetch (default: 200) |
-| `--fetch-articles` / `--no-fetch-articles` | Extract external article text (default: on) |
-| `--download-media` / `--no-download-media` | Download images locally (default: on) |
-| `--rewrite-visible` | Rewrite all visible bookmarks |
-| `--update-existing` | Add missing summary/tags/translation to existing notes |
-| `-v`, `--verbose` | Debug logging |
-| `-q`, `--quiet` | Warnings only |
+## FAQ 与注意事项
 
-### Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `GEMINI_API_KEY` | Gemini API key (preferred for AI) |
-| `ANTHROPIC_API_KEY` | Claude API key (fallback) |
-| `BIRDSEED_COOKIE` | X cookie string (alternative to login.py) |
-| `BIRDSEED_GEMINI_MODEL` | Gemini model override (default: `gemini-2.0-flash`) |
-| `BIRDSEED_CLAUDE_MODEL` | Claude model override (default: `claude-sonnet-4-6`) |
-| `CHROME_BIN` | Chrome path override for login.py |
-
-You can also set language permanently in `data/config.json`:
-```json
-{
-  "language": "zh"
-}
-```
-
-## How It Works
-
-```
-1. Load cookies from data/storage_state.json
-2. Fetch bookmarks via X GraphQL API (/i/api/graphql/.../Bookmarks)
-3. For X Articles → fetch full text via TweetDetail API
-4. Resolve t.co short URLs
-5. Extract external article text (trafilatura, optional)
-6. AI: generate summary + tags in one call
-7. AI: translate content (English→Chinese by default, configurable)
-8. Write Markdown notes + download images
-9. Generate MOC index
-10. Update state.json (incremental tracking)
-```
-
-## Scheduling
-
-### cron (Linux/macOS)
-
-```bash
-# Every day at 10am
-0 10 * * * cd /path/to/birdseed && python3 sync.py -q
-```
-
-### Obsidian + OpenClaw
-
-If you use [OpenClaw](https://github.com/openclaw/openclaw), add birdseed as a cron job:
-
-```bash
-# ~/.openclaw/openclaw.json → cron → jobs
-{
-  "name": "X Bookmarks Sync",
-  "schedule": { "kind": "cron", "expr": "0 10 * * *", "tz": "Asia/Shanghai" },
-  "payload": {
-    "kind": "agentTurn",
-    "model": "google/gemini-3-flash-preview",
-    "message": "Run `birdseed --quiet`, then report new bookmarks count and any errors. Exit code 2 = cookie expired, tell me to re-run `birdseed-login`."
-  }
-}
-```
-
-Or add to `HEARTBEAT.md` for periodic checks with a 48-hour throttle.
-
-## Configuration
-
-### Output directory
-
-Option 1: CLI flag
-```bash
-python3 sync.py --output-dir /path/to/obsidian/vault/X-Bookmarks
-```
-
-Option 2: Config file (`data/config.json`)
-```json
-{
-  "output_dir": "/path/to/obsidian/vault/X-Bookmarks"
-}
-```
-
-### Cookie refresh
-
-Cookies typically last weeks to months. When they expire, sync.py exits with code 2:
-
-```
-Authentication failed (401). Cookie may be expired.
-```
-
-Just re-run `python3 login.py`.
-
-## FAQ
-
-**Q: Is this against X's ToS?**
-A: This tool uses X's internal web API with your own login cookies — the same requests your browser makes. It only reads your own bookmarks and performs no write actions. Use responsibly.
-
-**Q: What are X Articles?**
-A: X's long-form post feature (no character limit). birdseed fetches the full plain text via a separate API call.
-
-**Q: Can I use this without Obsidian?**
-A: Yes. The output is standard Markdown files. Works with any Markdown editor or note-taking app.
-
-**Q: Do I need an AI API key?**
-A: No. AI features (summary, tags, translation) are optional enhancements.
-
-**Q: Can I change the output language?**
-A: Yes! Use `--language zh` for Chinese output (summary, tags, labels all in Chinese), or `--language en` for English (default). Set it permanently in `data/config.json` with `{"language": "zh"}`.
-
-
-## 中文说明
-
-把 X（Twitter）收藏夹同步到 Obsidian 的本地工具。本地、增量、带 AI 增强。
-
-```
-收藏夹 → GraphQL API → AI 增强 → Obsidian Markdown
-```
-
-### 为什么用 birdseed？
-
-- **不靠浏览器自动化** — 用 X 内部 GraphQL API，不是 Playwright/Selenium 爬取
-- **支持 X Article** — 长文完整提取正文（不是只有 t.co 短链接）
-- **AI 增强** — 自动摘要、分类标签、可选英译中（Gemini / Claude）
-- **增量同步** — 只同步新收藏，已处理的记录在 state.json
-- **本地私密** — 数据只存你自己的机器，不上传任何第三方
-- **开箱即用** — 登录一次就能跑
-
-### 快速开始
-
-```bash
-# 1. 拉代码
-git clone https://github.com/kirozeng/birdseed.git
-cd birdseed
-
-# 2. 推荐：可编辑安装，并启用登录 + 外链文章提取
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[login,article]"
-python -m playwright install chromium
-
-# 3. 登录 X
-birdseed-login
-# 会打开 Chrome，手动登录（支持 Google SSO/二步验证）
-# 收藏页加载后按回车，cookie 自动保存
-
-# 4. 同步
-birdseed --language zh
-```
-
-### 配置中文输出
-
-在 `data/config.json` 里写中文输出，不用每次传 flag：
-
-```json
-{
-  "language": "zh",
-  "output_dir": "/你的/Obsidian/Vault/X Bookmarks"
-}
-```
-
-设好后 `birdseed` 自动用中文输出：摘要、标签、标签内容都是中文，英文内容附中文翻译。
-
-### AI 增强（可选）
-
-```bash
-# Gemini（推荐，有免费额度）
-export GEMINI_API_KEY="your-key"
-
-# 或 Claude
-export ANTHROPIC_API_KEY="your-key"
-```
-
-没 AI key 也能跑，只是没有摘要、智能标签和翻译。
-
-### 常用命令
-
-```bash
-birdseed                    # 普通增量同步
-birdseed -q                 # 安静模式（cron 用）
-birdseed -v                 # 详细日志
-birdseed --limit 50         # 限制拉取数量
-birdseed --rewrite-visible  # 重写所有可见收藏
-birdseed --update-existing  # 给已有笔记补摘要/标签/翻译
-```
-
-如果没有安装命令入口，也可以在仓库目录里继续用 `python3 sync.py` / `python3 login.py`。
-
-### Cookie 过期
-
-Cookie 通常能持续几周到几个月。过期时 `birdseed` exit code 2，重新跑 `birdseed-login` 就行。
-
-### OpenClaw 集成
-
-如果你用 [OpenClaw](https://github.com/openclaw/openclaw)，加个 cron：
-
-```bash
-# ~/.openclaw/openclaw.json → cron → jobs
-{
-  "name": "X Bookmarks Sync",
-  "schedule": { "kind": "cron", "expr": "0 10 * * *", "tz": "Asia/Shanghai" },
-  "payload": {
-    "kind": "agentTurn",
-    "model": "google/gemini-3-flash-preview",
-    "message": "执行 X 收藏夹同步：运行 `birdseed --quiet`，然后汇报结果。exit code 2 = cookie 过期。"
-  }
-}
-```
-
-### FAQ
-
-**Q: 会违反 X 的 ToS 吗？**
-A: 用的是 X 自己的内部 web API + 你自己的 cookie——跟浏览器发的请求一模一样。只读自己的收藏，不做任何写操作。理性使用。
-
-**Q: 不用 Obsidian 可以吗？**
-A: 可以。输出是标准 Markdown，任何笔记软件都能用。
-
-**Q: X Article 是什么？**
-A: X 的长文功能（不限 280 字）。birdseed 会另外调用一次 TweetDetail API 拿完整文本。
+- **会修改 X 收藏吗？** 不会。xMarks 只读取当前登录账号的收藏及对应内容，不发帖、不取消收藏，也不修改 X 账号。默认会尝试提取部分外链正文，可用 `--no-fetch-articles` 关闭。
+- **同步退出码 `2` 是什么意思？** 登录 Cookie 缺失、过期或被拒绝，请重新运行 `./scripts/login.sh`。退出码 `1` 表示其他同步失败，请查阅日志。
+- **为什么有些收藏没有写入？** 检查发布时间是否在筛选范围内，以及是否已同步或手动剪藏。怀疑提前停止造成遗漏时可用 `--full-scan`。已有笔记不会被重写，只有目标笔记目录直属的 `.md` 文件会参与去重。
+- **会下载视频吗？** 不会。笔记包含视频链接，能取得封面时会保存封面，也可用 `--no-download-media` 关闭本地媒体下载。
+- **为什么有些长文或线程不完整？** X 的网页接口可能变化。长线程只拼接接口返回的、由同一作者通过自回复串起的内容；未返回的楼层无法补齐。
+- **哪些文件不应公开？** `data/storage_state.json`、`data/chrome-profile/`、`data/state.json`、`data/config.json` 和 `logs/` 均为本地数据。分享报错前，请去掉 Cookie、代理凭据和个人路径。
 
 ---
 
 ## License
 
-MIT
+[MIT](./LICENSE)
+
+- Original work (`birdseed`): Copyright (c) 2026 Kiro Zeng
+- Modifications and enhancements (`xMarks`): Copyright (c) 2026 aflypigpig
 
 ## Credits
 
-Inspired by [x2o](https://github.com/kiki123124/x2o) for the GraphQL API approach.
-
-Built with 🐦 and 🤖 by Kiro Zeng.
+Based on [birdseed](https://github.com/kirozeng/birdseed) by **Kiro Zeng** (MIT License), which was inspired by [x2o](https://github.com/kiki123124/x2o) for the GraphQL API approach.
