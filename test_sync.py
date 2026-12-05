@@ -1,8 +1,10 @@
+import errno
 import io
 import json
 import os
 import plistlib
 import shutil
+import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -37,12 +39,28 @@ def test_local_date_and_readable_title():
     assert sync.sanitize_filename(" -a#^[]|*\\<>:?/\n\x00\u200b-  好，- ") == "a-好，"
 
 
+def test_filename_omits_unsupported_unicode():
+    assert sync.sanitize_filename("\U0001faea\U0001faea人才啊！！！") == "人才啊！！！"
+    unsupported = "\x01\u200d\ud800\ue000\u0378\u2028\u2029\U0001f600"
+    assert sync.sanitize_filename(f"中文 {unsupported} English 2026！") == "中文 English 2026！"
+
+
+def test_filename_title_skips_lines_without_usable_letters(tmp_path):
+    item = tweet(1, fullText="\U00020000\n普通标题")
+    (note,), failed = sync.write_notes([item], tmp_path, tmp_path, NOW, None)
+
+    assert failed == 0
+    assert note.name == "2026-12-05-某位 作者-普通标题.md"
+    assert sync.read_frontmatter(note)["title"] == "\U00020000"
+
+
 def test_notes_collide_without_overwriting_and_use_fixed_properties(tmp_path):
     output = tmp_path / "clips"
     first = tweet(100, authorName="\u200b★ /#", articleTitle='中文，"标题"',
                   metrics={"likes": 4}, articleSourceUrl="https://example.org/article")
     second = tweet(101, authorName="\u200b★ /#", articleTitle='中文，"标题"')
-    paths = sync.write_notes([first, second], output, tmp_path, NOW, None)
+    paths, failed = sync.write_notes([first, second], output, tmp_path, NOW, None)
+    assert failed == 0
     assert [path.name for path in paths] == ["2026-12-05-writer-中文，-标题.md", "2026-12-05-writer-中文，-标题-2.md"]
     text = paths[0].read_text()
     assert "\ntags:\n  - x\n  - Twitter\n  - bookmark\n---\n" in text
@@ -54,10 +72,12 @@ def test_notes_collide_without_overwriting_and_use_fixed_properties(tmp_path):
         "article_url": "https://example.org/article", "tags": ["x", "Twitter", "bookmark"],
     }
     long = tweet(102, authorName="😺" + "名" * 100, articleTitle="题" * 100)
-    longest, = sync.write_notes([long], output, tmp_path, NOW, None)
+    (longest,), failed = sync.write_notes([long], output, tmp_path, NOW, None)
+    assert failed == 0
     assert len(longest.name.encode()) <= 200
     assert len(longest.stem.rsplit("-", 1)[-1]) <= 50
-    unknown, = sync.write_notes([tweet(103, authorName="★", authorHandle="\u200b")], output, tmp_path, NOW, None)
+    (unknown,), failed = sync.write_notes([tweet(103, authorName="★", authorHandle="\u200b")], output, tmp_path, NOW, None)
+    assert failed == 0
     assert "-unknown-" in unknown.name
     assert {path.name for path in output.iterdir()} == {path.name for path in [*paths, longest, unknown]}
 
@@ -173,6 +193,39 @@ class Response(io.BytesIO):
         return self.url
 
 
+def test_apfs_note_and_attachment_names_preserve_original_tweet_title(tmp_path):
+    title = "\U0001faea\U0001faea人才啊！！！@Stellakjbk"
+    item = tweet(1, authorName="Lonely", postedAt="2026-11-30T00:00:00Z", fullText=f" {title} \n\n原文！",
+                 media=[{"url": image("photo")["media_url_https"]}])
+    output = tmp_path / "clips"
+
+    def open_image(request, timeout):
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    sync.write_notes([item], output, tmp_path, NOW, open_image)
+    note = output / "2026-11-30-Lonely-人才啊！！！@Stellakjbk.md"
+    attachment = "2026-11-30-Lonely-人才啊！！！@Stellakjbk-20261205-1345.jpg"
+    assert (tmp_path / "100-Attachments/images/2026-12" / attachment).read_bytes() == b"\xff\xd8\xffimage"
+    assert sync.read_frontmatter(note)["title"] == title
+    assert f"{title} \n\n原文！" in note.read_text()
+    assert f"![[{attachment}]]" in note.read_text()
+
+
+def test_note_uses_handle_for_emoji_author_and_trims_article_title(tmp_path):
+    item = tweet(1, authorName="\U0001faea😺★", articleTitle=" How the Claude Code team does code review ")
+
+    sync.write_notes([item], tmp_path, tmp_path, NOW, None)
+    note, = tmp_path.glob("*.md")
+    assert note.name == "2026-12-05-writer-How the Claude Code team does code review.md"
+    assert sync.read_frontmatter(note)["title"] == "How the Claude Code team does code review"
+
+
+def test_new_markdown_note_is_readable_by_other_users(tmp_path):
+    sync.write_notes([tweet(1)], tmp_path, tmp_path, NOW, None)
+    note, = tmp_path.glob("*.md")
+    assert stat.S_IMODE(note.stat().st_mode) == 0o644
+
+
 def test_images_try_orig_fallback_and_never_save_video(tmp_path):
     from xmarks_api import parse_tweet
 
@@ -197,7 +250,8 @@ def test_images_try_orig_fallback_and_never_save_video(tmp_path):
         return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
 
     output = tmp_path / "00-raw" / "Clippings"
-    path, = sync.write_notes([item], output, tmp_path, NOW, open_url)
+    (path,), failed = sync.write_notes([item], output, tmp_path, NOW, open_url)
+    assert failed == 0
     text = path.read_text()
     assert original.read_bytes() == b"untouched"
     assert sorted(path.name for path in attachment_dir.iterdir()) == sorted([
@@ -510,10 +564,73 @@ def test_note_write_failure_leaves_no_partial_note(tmp_path, monkeypatch):
     def open_image(request, timeout):
         return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
 
-    with pytest.raises(OSError, match="simulated disk failure"):
-        sync.write_notes([item], output, tmp_path, NOW, open_image)
+    assert sync.write_notes([item], output, tmp_path, NOW, open_image) == ([], 1)
     assert not list(output.iterdir())
     assert not list((tmp_path / "100-Attachments/images/2026-12").iterdir())
+
+
+def test_temp_cleanup_failure_does_not_remove_published_notes_attachments(tmp_path, monkeypatch, caplog):
+    item = tweet(1, media=[{"url": image("test")["media_url_https"]}])
+    unlink = Path.unlink
+
+    def deny_temp_cleanup(path, *args, **kwargs):
+        if path.name.startswith(".xmarks-"):
+            raise PermissionError(path)
+        return unlink(path, *args, **kwargs)
+
+    def open_image(request, timeout):
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deny_temp_cleanup)
+        (note,), failed = sync.write_notes([item], tmp_path / "clips", tmp_path, NOW, open_image)
+
+    assert failed == 0
+    attachment, = (tmp_path / "100-Attachments/images/2026-12").iterdir()
+    assert f"![[{attachment.name}]]" in note.read_text()
+    assert any("无法清理临时笔记" in message for message in caplog.messages)
+
+
+def test_sync_saves_state_and_continues_after_attachment_write_failure(isolated, monkeypatch, capsys, caplog):
+    items = [raw_tweet(tweet_id, media=[image(f"{tweet_id}-photo")]) for tweet_id in (1, 2, 3)]
+    items[1]["legacy"]["extended_entities"]["media"].append(image("2-failing"))
+    state_path = isolated.parents[2] / "data" / "state.json"
+    monkeypatch.setattr(sync, "STATE_PATH", state_path)
+    notifications = []
+    monkeypatch.setattr(sync, "notify_failure", notifications.append)
+
+    def open_url(request, timeout):
+        if "/Bookmarks?" in request.full_url:
+            return Response(bookmark_page(items))
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    original_open = Path.open
+
+    def fail_second_attachment(path, mode="r", *args, **kwargs):
+        if mode == "xb" and "Text 2" in path.name and path.stem.endswith(" 1"):
+            raise OSError(errno.EILSEQ, "Illegal byte sequence", str(path))
+        return original_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_second_attachment)
+        assert sync.main(["--cookie", COOKIE, "--no-delay"]) == 1
+
+    summary = capsys.readouterr()
+    assert "wrote=2 failed=1" in summary.out
+    assert "--full-scan" in summary.err
+    assert len(notifications) == 1 and "--full-scan" in notifications[0]
+    assert any("推文 2" in message and "Illegal byte sequence" in message for message in caplog.messages)
+    state = json.loads(state_path.read_text())
+    assert set(state["seen"]) == {"1", "3"}
+    assert {Path(entry["notePath"]) for entry in state["seen"].values()} == set(isolated.glob("*.md"))
+    attachments = isolated.parents[1] / "100-Attachments/images/2026-12"
+    assert sorted(path.name for path in attachments.iterdir()) == [
+        "2026-12-05-writer 名-Text 1-20261205-1345.jpg", "2026-12-05-writer 名-Text 3-20261205-1345.jpg",
+    ]
+
+    assert sync.main(["--cookie", COOKIE, "--no-delay", "--full-scan"]) == 0
+    assert set(json.loads(state_path.read_text())["seen"]) == {"1", "2", "3"}
 
 
 def test_external_article_extracts_html_and_ignores_binary():

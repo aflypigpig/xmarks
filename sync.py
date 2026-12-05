@@ -308,16 +308,19 @@ def run_sync(args):
     client = XClient(cookie, open_url, lambda: None if args.no_delay else sleep(random.uniform(0.4, 1.1)))
     selected = select_bookmarks(client, args, known_ids, cutoff)
     enrich_items(selected.items, client, open_url, args.fetch_articles)
-    written = write_notes(selected.items, output_dir, vault_dir, synced_at, open_url if args.download_media else None)
-    if args.generate_moc:
-        generate_moc(output_dir)
+    written, failed = write_notes(selected.items, output_dir, vault_dir, synced_at, open_url if args.download_media else None)
     for item in selected.items:
         if "notePath" in item:
             state["seen"][item["tweetId"]] = {"url": item["url"], "syncedAt": synced_at.isoformat(), "notePath": item["notePath"]}
     state.update(version=1, lastRun=synced_at.isoformat())
     atomic_json(STATE_PATH, state)
+    failure_summary = f" failed={failed}" if failed else ""
     print(f"xMarks: fetched={selected.fetched} in_window={selected.in_window} "
-          f"skipped_old={selected.skipped_old} skipped_seen={selected.skipped_seen} wrote={len(written)}")
+          f"skipped_old={selected.skipped_old} skipped_seen={selected.skipped_seen} wrote={len(written)}{failure_summary}")
+    if args.generate_moc:
+        generate_moc(output_dir)
+    if failed:
+        raise SyncError(f"{failed} 条收藏写入失败，已保存成功条目的进度。请查看警告并使用 --full-scan 重试")
 
 
 def main(argv=None):

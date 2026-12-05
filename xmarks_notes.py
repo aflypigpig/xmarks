@@ -18,6 +18,7 @@ from xmarks_api import SHANGHAI, is_video_url, parse_timestamp
 
 log = logging.getLogger("xmarks")
 INVALID_FILENAME = frozenset('#^[]|*\\<>:?/"')
+INVALID_FILENAME_CATEGORIES = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
 URL_RE = re.compile(r"https?://\S+")
 MEDIA_LINK_RE = re.compile(r"https?://(?:www\.)?(?:x|twitter)\.com/\S+/(?:photo|video)/\d+")
 REPLY_PREFIX_RE = re.compile(r"^(?:(?:Replying to|回复)\s+)?@\w+(?:[:：]\s*|\s+|$)", re.I)
@@ -33,15 +34,22 @@ def parse_twitter_date(value):
 
 def sanitize_filename(value):
     replaced = "".join(
-        "-" if character in INVALID_FILENAME or unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else character
+        "-" if character in INVALID_FILENAME else character
         for character in unicodedata.normalize("NFC", value or "")
+        if ord(character) < 0x1F000 and unicodedata.category(character) not in INVALID_FILENAME_CATEGORIES
     )
     return re.sub(r"\s*-+(?:\s*-+)*\s*", "-", re.sub(r"\s+", " ", replaced)).strip(" -")
 
 
-def clean_title(text, limit=50):
+def _title_lines(text):
     for line in (text or "").splitlines():
-        line = REPLY_PREFIX_RE.sub("", URL_RE.sub("", line).strip())
+        title = REPLY_PREFIX_RE.sub("", URL_RE.sub("", line).strip()).strip()
+        if title:
+            yield title
+
+
+def clean_title(text, limit=50):
+    for line in _title_lines(text):
         title = sanitize_filename(line)
         if any(character.isalnum() for character in title):
             return title[:limit].rstrip(" -")
@@ -88,7 +96,14 @@ def _plain_body(text):
 
 
 def _note_title(item):
-    return item.get("articleTitle") or clean_title(item.get("fullText"))
+    if article_title := item.get("articleTitle", ""):
+        return article_title.strip() or "未命名收藏"
+    fallback = ""
+    for title in _title_lines(item.get("fullText")):
+        if any(character.isalnum() for character in title):
+            return title
+        fallback = fallback or title
+    return fallback or "未命名收藏"
 
 
 def _clip_utf8(text, limit):
@@ -104,7 +119,10 @@ def _note_path(output_dir, item):
             author = _clip_utf8(candidate, 50)
             if author:
                 break
-    title = sanitize_filename(_note_title(item))[:50].rstrip(" -") or "未命名收藏"
+    if article_title := item.get("articleTitle"):
+        title = sanitize_filename(article_title)[:50].rstrip(" -") or "未命名收藏"
+    else:
+        title = clean_title(item.get("fullText"))
     base = f"{date}-{author}-"
     for counter in range(1, 100_000):
         suffix = f"-{counter}.md" if counter > 1 else ".md"
@@ -225,25 +243,32 @@ def build_note(item, synced_at, images):
 
 def write_notes(items, output_dir, vault_dir, synced_at, open_url):
     written = []
+    failed = 0
     if items:
         output_dir.mkdir(parents=True, exist_ok=True)
     synced_at = synced_at.astimezone(SHANGHAI)
     for item in items:
-        path = _note_path(output_dir, item)
-        if path is None:
-            continue
         created_paths = []
         try:
+            path = _note_path(output_dir, item)
+            if path is None:
+                continue
             images = _save_attachments(item, path, vault_dir, synced_at, open_url, created_paths)
             note = build_note(item, synced_at, images)
             _create_note(path, note)
-        except Exception:
+        except Exception as error:
+            failed += 1
+            log.warning("推文 %s 写入失败：%s", item.get("tweetId", "unknown"), error)
+            log.debug("笔记写入异常详情", exc_info=True)
             for image in created_paths:
-                image.unlink(missing_ok=True)
-            raise
+                try:
+                    image.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    log.warning("无法清理未完成的附件 %s：%s", image, cleanup_error)
+            continue
         written.append(path)
         item["notePath"] = str(path)
-    return written
+    return written, failed
 
 
 def _create_note(path, note):
@@ -252,10 +277,14 @@ def _create_note(path, note):
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".xmarks-", delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(note)
+        os.chmod(temporary, 0o644)
         os.link(temporary, path)
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as error:
+                log.warning("无法清理临时笔记 %s：%s", temporary, error)
 
 
 def generate_moc(output_dir):
