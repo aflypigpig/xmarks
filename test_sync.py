@@ -1,297 +1,559 @@
-#!/usr/bin/env python3
-"""Unit tests for birdseed sync.py — no network dependency."""
-
+import io
 import json
-import sys
-import tempfile
+import os
+import plistlib
+import shutil
+import subprocess
+from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pytest
 
-import sync as sync_module
-from sync import (
-    is_noise_content,
-    extract_main_content,
-    is_primarily_english,
-    clean_title,
-    slugify,
-    parse_twitter_date,
-    normalize_text,
-    set_language,
-)
+import sync
 
 
-def test_is_noise_content():
-    assert is_noise_content("回复 @user: 谢谢！") == True
-    assert is_noise_content("Replying to @user") == True
-    assert is_noise_content("@username") == True
-    assert is_noise_content("...") == True
-    assert is_noise_content("hi") == True
-    assert is_noise_content("") == True
-    assert is_noise_content(None) == True
-
-    assert is_noise_content("This is a meaningful tweet about AI technology.") == False
-    assert is_noise_content("今天天气真好，分享一些想法...") == False
-    print("✓ Noise detection tests passed")
+NOW = datetime(2026, 12, 5, 13, 45, tzinfo=timezone(timedelta(hours=8)))
+COOKIE = "ct0=fixture; auth_token=fixture"
 
 
-def test_extract_main_content():
-    text = """Replying to @user
-This is the actual content of the tweet.
-
-It has multiple paragraphs."""
-
-    result = extract_main_content(text)
-    assert "Replying to" not in result
-    assert "actual content" in result
-    assert "multiple paragraphs" in result
-
-    assert extract_main_content("") == ""
-    assert extract_main_content(None) == ""
-    print("✓ Main content extraction tests passed")
+def tweet(tweet_id, **fields):
+    return {
+        "tweetId": str(tweet_id), "fullText": "你好，世界！ Good notes",
+        "authorName": "某位 作者", "authorHandle": "writer",
+        "postedAt": "2026-12-04T20:00:00Z", "metrics": {}, "media": [],
+        "url": f"https://x.com/writer/status/{tweet_id}", **fields,
+    }
 
 
-def test_extract_main_content_photo_cleanup():
-    """Photo/video URLs should be removed from text."""
-    text = "推荐一个好博主 https://twitter.com/user/status/123/photo/1"
-    result = extract_main_content(text)
-    assert "photo/1" not in result
-    assert "推荐一个好博主" in result
-
-    text2 = "看这个视频 https://x.com/user/status/456/video/1"
-    result2 = extract_main_content(text2)
-    assert "video/1" not in result2
-    assert "看这个视频" in result2
-
-    # Bare t.co at end of line
-    text3 = "一条推文 https://t.co/abc123"
-    result3 = extract_main_content(text3)
-    assert "t.co" not in result3
-    assert "一条推文" in result3
-    print("✓ Photo/video URL cleanup tests passed")
+def test_local_date_and_readable_title():
+    assert sync.parse_twitter_date("Fri Dec 04 20:00:00 +0000 2026") == "2026-12-05"
+    assert sync.parse_twitter_date("2026-12-04T20:00:00Z") == "2026-12-05"
+    assert sync.clean_title("https://t.co/abc\n回复 @writer: 中文，标题！ hello  world") == "中文，标题！ hello world"
+    assert sync.clean_title("好！") == "好！"
+    assert sync.sanitize_filename(" -a#^[]|*\\<>:?/\n\x00\u200b-  好，- ") == "a-好，"
 
 
-def test_is_primarily_english():
-    assert is_primarily_english("This is an English tweet about technology.") == True
-    assert is_primarily_english("这是一个中文推文") == False
-    assert is_primarily_english("今天分享一个 AI 工具") == False
-    assert is_primarily_english("") == False
-    print("✓ English detection tests passed")
+def test_notes_collide_without_overwriting_and_use_fixed_properties(tmp_path):
+    output = tmp_path / "clips"
+    first = tweet(100, authorName="\u200b★ /#", articleTitle='中文，"标题"',
+                  metrics={"likes": 4}, articleSourceUrl="https://example.org/article")
+    second = tweet(101, authorName="\u200b★ /#", articleTitle='中文，"标题"')
+    paths = sync.write_notes([first, second], output, tmp_path, NOW, None)
+    assert [path.name for path in paths] == ["2026-12-05-writer-中文，-标题.md", "2026-12-05-writer-中文，-标题-2.md"]
+    text = paths[0].read_text()
+    assert "\ntags:\n  - x\n  - Twitter\n  - bookmark\n---\n" in text
+    assert 'title: "中文，\\"标题\\""' in text
+    assert sync.read_frontmatter(paths[0]) == {
+        "title": '中文，"标题"', "source": first["url"], "author": "@writer", "author_name": first["authorName"],
+        "tweet_id": "100", "published": "2026-12-05", "created": "2026-12-05",
+        "synced_at": NOW.isoformat(), "likes": 4, "retweets": 0, "replies": 0,
+        "article_url": "https://example.org/article", "tags": ["x", "Twitter", "bookmark"],
+    }
+    long = tweet(102, authorName="😺" + "名" * 100, articleTitle="题" * 100)
+    longest, = sync.write_notes([long], output, tmp_path, NOW, None)
+    assert len(longest.name.encode()) <= 200
+    assert len(longest.stem.rsplit("-", 1)[-1]) <= 50
+    unknown, = sync.write_notes([tweet(103, authorName="★", authorHandle="\u200b")], output, tmp_path, NOW, None)
+    assert "-unknown-" in unknown.name
+    assert {path.name for path in output.iterdir()} == {path.name for path in [*paths, longest, unknown]}
 
 
-def test_clean_title():
-    # English mode (default)
-    set_language("en")
-    assert clean_title("Replying to @user: Actual Title Here") == "Actual Title Here"
-    assert clean_title("回复 @user: 实际标题内容") == "实际标题内容"
-    assert clean_title("") == "Untitled Bookmark"
-    assert clean_title("https://t.co/abc123") == "Untitled Bookmark"
-    assert clean_title("hi") == "Untitled Bookmark"
-    assert "Claude" in clean_title("Claude + Obsidian 最猛方案")
-
-    # Chinese mode
-    set_language("zh")
-    assert clean_title("") == "未命名收藏"
-    assert clean_title("hi") == "未命名收藏"
-
-    # Reset to default
-    set_language("en")
-    print("✓ Title cleaning tests passed")
+def test_scan_reads_old_and_new_frontmatter_shapes(tmp_path):
+    (tmp_path / "renamed.md").write_text("---\ntitle: 'A --- B'\nsource: 'https://x.com/person/status/101?s=20'\n---\n")
+    (tmp_path / "legacy.md").write_text('---\nsource: x-bookmarks\ntweet_url: "https://twitter.com/person/status/102"\n---\n')
+    (tmp_path / "manual.md").write_text("---\ntweet_id: 103\n---\n")
+    (tmp_path / "other.md").write_text("---\nsource: https://example.org/status/999\n---\n")
+    assert sync.scan_note_ids(tmp_path) == {"101", "102", "103"}
 
 
-def test_slugify():
-    result = slugify("Test Title!!!", limit=20)
-    assert "Test" in result and "Title" in result
-
-    result2 = slugify("中文标题测试", limit=20)
-    assert "中文标题测试" in result2
-
-    assert slugify("") == "bookmark"
-    assert slugify(None) == "bookmark"
-    print("✓ Slugify tests passed")
-
-
-def test_parse_twitter_date():
-    # Standard Twitter format
-    assert parse_twitter_date("Mon Mar 25 12:00:00 +0000 2026") == "2026-03-25"
-    # Already ISO
-    assert parse_twitter_date("2026-03-25") == "2026-03-25"
-    assert parse_twitter_date("2026-03-25T12:00:00Z") == "2026-03-25"
-    # Empty
-    result = parse_twitter_date("")
-    assert len(result) == 10 and result[4] == "-"  # returns today's date
-    print("✓ Twitter date parsing tests passed")
+def raw_tweet(tweet_id, *, parent=None, author="writer", text=None, media=(), **fields):
+    return {
+        "rest_id": str(tweet_id),
+        "core": {"user_results": {"result": {"core": {"screen_name": author, "name": f"{author} 名"}}}},
+        "legacy": {
+            "created_at": f"Fri Dec 04 20:{int(tweet_id) % 60:02}:00 +0000 2026",
+            "full_text": text or f"Text {tweet_id}", "conversation_id_str": "1",
+            "in_reply_to_status_id_str": str(parent) if parent is not None else None,
+            "in_reply_to_screen_name": author if parent is not None else None,
+            "extended_entities": {"media": list(media)},
+        }, **fields,
+    }
 
 
-def test_filename_format():
-    text = "试了200多个龙虾OpenClaw技能，只留了这10个必装的"
-    date_part = "2026-03-20"
-    title_part = slugify(clean_title(text), limit=60)
-    filename = f"{date_part}-{title_part}.md"
-
-    assert filename.startswith("2026-03-20-")
-    assert filename.endswith(".md")
-    assert "龙虾" in filename or "OpenClaw" in filename
-    print(f"✓ Filename format test passed: {filename}")
+def content(result):
+    return {"tweet_results": {"result": result}}
 
 
-def test_normalize_text():
-    assert normalize_text("hello\n\n\n\nworld") == "hello\n\nworld"
-    assert normalize_text("  spaces  ") == "spaces"
-    assert normalize_text("") == ""
-    assert normalize_text(None) == ""
-    print("✓ Normalize text tests passed")
+def timeline_entry(result):
+    return {"entryId": f"tweet-{result['rest_id']}", "content": {"itemContent": content(result)}}
 
 
-def test_merge_frontmatter_tags():
-    content = """---
-source: x-bookmarks
-tags: [x-bookmark]
----
-
-Body
-"""
-
-    updated, added = sync_module._merge_frontmatter_tags(
-        content, ["AI", "Open Source", "AI"]
-    )
-    assert added == ["AI", "Open-Source"]
-    assert "tags: [x-bookmark, AI, Open-Source]" in updated
-
-    updated_again, added_again = sync_module._merge_frontmatter_tags(updated, ["AI"])
-    assert added_again == []
-    assert updated_again == updated
-    print("✓ Frontmatter tag merge tests passed")
+def image(name, **fields):
+    return {"media_url_https": f"https://pbs.twimg.com/media/{name}.jpg?name=small", **fields}
 
 
-def test_update_existing_notes_adds_summary_and_tags():
-    set_language("en")
-    body = "这是一段关于 AI、Obsidian 和知识管理的中文内容。" * 30
+def test_detail_combines_connected_self_replies_and_all_media():
+    from xmarks_api import merge_detail, parse_tweet, detail_tweets
 
-    old_get_ai_key = sync_module._get_ai_key
-    old_generate_summary_and_tags = sync_module.generate_summary_and_tags
-    try:
-        sync_module._get_ai_key = lambda: ("gemini", "fake-key")
-        sync_module.generate_summary_and_tags = lambda text: (
-            "生成摘要",
-            ["AI", "Open Source"],
-        )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            note_path = output_dir / "2026-03-25-Test.md"
-            note_path.write_text(
-                f"""---
-source: x-bookmarks
-tweet_id: "tweet-1"
-date: 2026-03-25
-tags: [x-bookmark]
----
-
-{body}
-""",
-                encoding="utf-8",
-            )
-
-            assert sync_module._update_existing_notes(output_dir) == 0
-            updated = note_path.read_text(encoding="utf-8")
-            assert "> **Summary:** 生成摘要" in updated
-            assert "tags: [x-bookmark, AI, Open-Source]" in updated
-            assert (output_dir / "X Bookmarks Index.md").exists()
-    finally:
-        sync_module._get_ai_key = old_get_ai_key
-        sync_module.generate_summary_and_tags = old_generate_summary_and_tags
-    print("✓ Existing note enrichment tests passed")
+    root = raw_tweet(1, text="1/ 主题 🧵")
+    root["legacy"]["reply_count"] = 3
+    note = {"note_tweet_results": {"result": {"text": "完整长推正文"}}}
+    quote = raw_tweet(9, media=[image("quote")])
+    quote["legacy"]["full_text"] = ""
+    focal = raw_tweet(2, parent=1, note_tweet=note, quoted_status_result={"result": quote})
+    article = {"article_results": {"result": {
+        "title": "长文", "plain_text": "完整长文章节",
+        "cover_media": {"media_info": {"original_img_url": image("cover")["media_url_https"]}},
+        "media_entities": [{"media_info": {"original_img_url": image("inline")["media_url_https"]}}],
+    }}}
+    reply = raw_tweet(3, parent=2, media=[image("reply")], article=article, author="WRITER")
+    stranger = raw_tweet(4, parent=2, author="other")
+    disconnected = raw_tweet(5, parent=4, text="不应拼接")
+    promoted = raw_tweet(6, parent=2, text="广告")
+    payload = {"data": {"threaded_conversation_with_injections_v2": {"instructions": [
+        {"type": "TimelineAddEntries", "entries": [timeline_entry(focal), timeline_entry(root)]},
+        {"type": "TimelineAddToModule", "moduleItems": [
+            {"item": {"itemContent": content(value)}} for value in (disconnected, stranger, reply, promoted)
+        ]},
+    ]}}}
+    payload["data"]["threaded_conversation_with_injections_v2"]["instructions"][1]["moduleItems"][-1]["item"]["itemContent"]["promotedMetadata"] = {}
+    bookmark = parse_tweet(focal)
+    merge_detail(bookmark, detail_tweets(payload))
+    assert bookmark["fullText"] == "1/ 主题 🧵\n\n完整长推正文\n\n完整长文章节"
+    assert [url[:url.index(".jpg")].rsplit("/", 1)[1] for url in (media["url"] for media in bookmark["media"])] == ["quote", "reply", "cover", "inline"]
+    assert bookmark["quotedTweet"]["url"].endswith("/status/9")
 
 
-def test_main_only_marks_written_items_seen():
-    old_argv = sys.argv[:]
-    old_state_path = sync_module.STATE_PATH
-    old_config_path = sync_module.CONFIG_PATH
-    old_load_cookie_string = sync_module.load_cookie_string
-    old_fetch_bookmarks_graphql = sync_module.fetch_bookmarks_graphql
-    old_enrich_x_articles = sync_module.enrich_x_articles
-    old_resolve_tco_urls_in_items = sync_module.resolve_tco_urls_in_items
-    old_extract_external_urls = sync_module._extract_external_urls
-    old_generate_summary_and_tags = sync_module.generate_summary_and_tags
+def test_detail_uses_focal_article_and_detects_thread_signals():
+    from xmarks_api import merge_detail, needs_detail, parse_tweet
 
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            output_dir = tmp_dir / "output"
-            sync_module.STATE_PATH = tmp_dir / "state.json"
-            sync_module.CONFIG_PATH = tmp_dir / "config.json"
-
-            good_item = {
-                "tweetId": "good-1",
-                "url": "https://x.com/user/status/good-1",
-                "authorName": "User",
-                "authorHandle": "user",
-                "postedAt": "2026-03-25",
-                "fullText": "This is a meaningful bookmark about AI and Obsidian notes.",
-                "media": [],
-                "metrics": {},
-            }
-            noise_item = {
-                "tweetId": "noise-1",
-                "url": "https://x.com/user/status/noise-1",
-                "authorName": "User",
-                "authorHandle": "user",
-                "postedAt": "2026-03-25",
-                "fullText": "hi",
-                "media": [],
-                "metrics": {},
-            }
-
-            sync_module.load_cookie_string = lambda cli_cookie=None: "ct0=fake"
-            sync_module.fetch_bookmarks_graphql = lambda cookie_str, limit=200: [
-                good_item,
-                noise_item,
-            ]
-            sync_module.enrich_x_articles = lambda items, cookie_str: None
-            sync_module.resolve_tco_urls_in_items = lambda items: None
-            sync_module._extract_external_urls = lambda items: [
-                item.setdefault("externalUrls", []) for item in items
-            ]
-            sync_module.generate_summary_and_tags = lambda text: ("", [])
-
-            sys.argv = [
-                "sync.py",
-                "--output-dir",
-                str(output_dir),
-                "--no-fetch-articles",
-                "--no-download-media",
-            ]
-
-            assert sync_module.main() == 0
-            state = json.loads(sync_module.STATE_PATH.read_text(encoding="utf-8"))
-            assert "good-1" in state["seen"]
-            assert "noise-1" not in state["seen"]
-            assert len(list(output_dir.glob("2026-03-25-*.md"))) == 1
-    finally:
-        sys.argv = old_argv
-        sync_module.STATE_PATH = old_state_path
-        sync_module.CONFIG_PATH = old_config_path
-        sync_module.load_cookie_string = old_load_cookie_string
-        sync_module.fetch_bookmarks_graphql = old_fetch_bookmarks_graphql
-        sync_module.enrich_x_articles = old_enrich_x_articles
-        sync_module.resolve_tco_urls_in_items = old_resolve_tco_urls_in_items
-        sync_module._extract_external_urls = old_extract_external_urls
-        sync_module.generate_summary_and_tags = old_generate_summary_and_tags
-    print("✓ State update skips unwritten items tests passed")
+    short = raw_tweet(1, text="Read https://t.co/xyz")
+    short["legacy"]["entities"] = {"urls": [{"url": "https://t.co/xyz", "expanded_url": "https://x.com/i/article/25"}]}
+    bookmark = parse_tweet(short)
+    assert needs_detail(bookmark)
+    detail = raw_tweet(1, article={"article_results": {"result": {"title": "长文", "plain_text": "全文"}}})
+    merge_detail(bookmark, [parse_tweet(raw_tweet(2, author="other", text="不相关")), parse_tweet(detail)])
+    assert bookmark["articleTitle"] == "长文"
+    assert bookmark["articleSourceUrl"] == "https://x.com/i/article/25"
+    assert bookmark["fullText"] == "全文"
+    article_without_link = raw_tweet(3, article={"article_results": {"result": {"rest_id": "42", "plain_text": "全文"}}})
+    assert parse_tweet(article_without_link)["articleSourceUrl"] == "https://x.com/i/article/42"
+    for signal in ("🧵 主题", "1/ 主题", "更多内容👇"):
+        assert needs_detail(tweet(10, fullText=signal, metrics={"replies": 1}))
+        assert not needs_detail(tweet(10, fullText=signal, metrics={"replies": 0}))
 
 
-if __name__ == "__main__":
-    test_is_noise_content()
-    test_extract_main_content()
-    test_extract_main_content_photo_cleanup()
-    test_is_primarily_english()
-    test_clean_title()
-    test_slugify()
-    test_parse_twitter_date()
-    test_filename_format()
-    test_normalize_text()
-    test_merge_frontmatter_tags()
-    test_update_existing_notes_adds_summary_and_tags()
-    test_main_only_marks_written_items_seen()
-    print("\n✅ All tests passed!")
+def test_article_cover_and_inline_gif_wrappers():
+    from xmarks_api import parse_tweet
+
+    mp4 = "https://video.twimg.com/animation.mp4"
+    inline = {"media_result": {"result": {"media_info": {"original_img_url": "https://pbs.twimg.com/tweet_video_thumb/clip.jpg",
+              "variants": [{"content_type": "video/mp4", "url": mp4}]}}}}
+    result = raw_tweet(10, article={"article_results": {"result": {"title": "文章", "preview_text": "预览",
+        "cover_media": {"media_info": {"original_img_url": "https://pbs.twimg.com/media/cover.jpg"}},
+        "media_entities": {"media": [inline]}, "content_state": {"blocks": [{"text": "第一段"}, {"text": "第二段"}]},
+    }}})
+    item = parse_tweet(result)
+    assert item["fullText"] == "第一段\n\n第二段"
+    assert item["media"][1]["videoUrl"] == mp4
+
+
+class Response(io.BytesIO):
+    def __init__(self, payload, content_type="application/json", url="https://x.com/"):
+        super().__init__(json.dumps(payload).encode() if isinstance(payload, dict) else payload)
+        self.headers = Message()
+        self.headers["Content-Type"] = content_type
+        self.url = url
+
+    def geturl(self):
+        return self.url
+
+
+def test_images_try_orig_fallback_and_never_save_video(tmp_path):
+    from xmarks_api import parse_tweet
+
+    mp4 = "https://video.twimg.com/high.mp4"
+    variants = [{"content_type": "video/mp4", "bitrate": bitrate, "url": url}
+                for bitrate, url in [(60, "https://video.twimg.com/low.mp4"), (120, mp4)]]
+    item = parse_tweet(raw_tweet(1, media=[image("video", type="video", video_info={"variants": variants}), image("photo"),
+                                          {"media_url_https": mp4}, image("wrong-content")]))
+    attachment_dir = tmp_path / "100-Attachments" / "images" / "2026-12"
+    attachment_dir.mkdir(parents=True)
+    original = attachment_dir / "2026-12-05-writer 名-Text 1-20261205-1345.jpg"
+    original.write_bytes(b"untouched")
+    requests = []
+
+    def open_url(request, timeout):
+        requests.append(request.full_url)
+        assert request.full_url != mp4
+        if "video.jpg" in request.full_url and "name=orig" in request.full_url:
+            raise URLError("unavailable")
+        if "wrong-content" in request.full_url:
+            return Response(b"\x00\x00\x00\x18ftypmp42", "image/jpeg", request.full_url)
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    output = tmp_path / "00-raw" / "Clippings"
+    path, = sync.write_notes([item], output, tmp_path, NOW, open_url)
+    text = path.read_text()
+    assert original.read_bytes() == b"untouched"
+    assert sorted(path.name for path in attachment_dir.iterdir()) == sorted([
+        original.name, original.stem + " 1.jpg", original.stem + " 2.jpg",
+    ])
+    assert f"![[{original.stem} 1.jpg]]" in text and f"![[{original.stem} 2.jpg]]" in text
+    assert mp4 in text and item["url"] in text and "low.mp4" not in text
+    assert requests[:3] == [image("video")["media_url_https"].replace("small", "orig"), image("video")["media_url_https"], image("photo")["media_url_https"].replace("small", "orig")]
+    assert list(output.iterdir()) == [path]
+
+
+def bookmark_page(items, cursor=None):
+    entries = [timeline_entry(value) for value in items]
+    if cursor is not None:
+        entries.append({"entryId": "cursor-bottom-1", "content": {"cursorType": "Bottom", "value": cursor}})
+    return {"data": {"bookmark_timeline_v2": {"timeline": {"instructions": [{"type": "TimelineAddEntries", "entries": entries}]}}}}
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"vault_dir": str(vault)}))
+    monkeypatch.setattr(sync, "CONFIG_PATH", config)
+    monkeypatch.setattr(sync, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(sync, "STORAGE_STATE_PATH", tmp_path / "storage_state.json")
+    monkeypatch.setattr(sync, "local_now", lambda: NOW)
+    monkeypatch.setattr(sync, "sleep", lambda seconds: pytest.fail(f"unexpected delay {seconds}"))
+    monkeypatch.setattr(sync, "notify_failure", lambda reason: pytest.fail(f"unexpected notification: {reason}"))
+    monkeypatch.delenv("XMARKS_COOKIE", raising=False)
+    monkeypatch.delenv("BIRDSEED_COOKIE", raising=False)
+    return vault / "00-raw" / "Clippings"
+
+
+def test_bookmarks_reach_newer_items_after_old_and_stop_after_combined_known(isolated, monkeypatch, capsys):
+    isolated.mkdir(parents=True)
+    (isolated / "old import.md").write_text("---\nsource: https://x.com/writer/status/10\n---\n")
+    sync.STATE_PATH.write_text(json.dumps({"seen": {str(value): {} for value in (11, 12, 13, 14)}}))
+    old = raw_tweet(1)
+    old["legacy"]["created_at"] = "2026-01-01"
+    on_cutoff = raw_tweet(2)
+    on_cutoff["legacy"]["created_at"] = "2026-06-07T16:00:00Z"
+    pages = iter([
+        bookmark_page([old, raw_tweet(10), on_cutoff], "page2"),
+        bookmark_page([raw_tweet(value) for value in (10, 11, 12, 13, 14, 15)], "stop"),
+    ])
+    variables = []
+
+    def open_url(request, timeout):
+        variables.append(json.loads(parse_qs(urlsplit(request.full_url).query)["variables"][0]))
+        return Response(next(pages))
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay"]) == 0
+    assert [value.get("cursor") for value in variables] == [None, "page2"]
+    assert capsys.readouterr().out == "xMarks: fetched=8 in_window=7 skipped_old=1 skipped_seen=6 wrote=1\n"
+    assert {path.name for path in isolated.glob("*.md")} == {"old import.md", "2026-06-08-writer 名-Text 2.md"}
+    assert set(json.loads(sync.STATE_PATH.read_text())["seen"]) == {"2", "11", "12", "13", "14"}
+
+
+@pytest.mark.parametrize("options, counts, expected", [
+    (["--limit", "1"], [1], ["1"]),
+    (["--max-pages", "1"], [20], ["1", "2"]),
+    (["--stop-after-old", "1", "--since-days", "180"], [20], []),
+    (["--stop-after-seen", "1", "--full-scan", "--generate-moc"], [20, 20], ["1", "3"]),
+])
+def test_pagination_controls(isolated, monkeypatch, options, counts, expected):
+    sync.STATE_PATH.write_text(json.dumps({"seen": {"2": {}}}) if "--full-scan" in options else "{}")
+    old = raw_tweet(1)
+    old["legacy"]["created_at"] = "2026-01-01"
+    pages = iter([bookmark_page([old, raw_tweet(2)], "again"), bookmark_page([raw_tweet(2), raw_tweet(3)], "again")])
+    actual_counts = []
+
+    def open_url(request, timeout):
+        actual_counts.append(json.loads(parse_qs(urlsplit(request.full_url).query)["variables"][0])["count"])
+        return Response(next(pages))
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay", "--since-days", "0", *options]) == 0
+    assert actual_counts == counts
+    assert sorted(sync.scan_note_ids(isolated)) == expected
+    assert (isolated / "X Bookmarks Index.md").exists() == ("--generate-moc" in options)
+
+
+def test_network_proxy_pacing_and_external_article_failure(isolated, monkeypatch):
+    config = json.loads(sync.CONFIG_PATH.read_text())
+    sync.CONFIG_PATH.write_text(json.dumps({**config, "proxy": "http://127.0.0.1:7890"}))
+    focal = raw_tweet(1, text="1/ topic 🧵 https://example.org/article https://example.org/backup")
+    focal["legacy"]["reply_count"] = 1
+    detail = {"data": {"threaded_conversation_with_injections_v2": {"instructions": [
+        {"type": "TimelineAddEntries", "entries": [timeline_entry(focal), timeline_entry(raw_tweet(2, parent=1))]},
+    ]}}}
+    calls = []
+
+    def open_url(request, timeout):
+        calls.append(request.full_url)
+        if "/Bookmarks?" in request.full_url:
+            return Response(bookmark_page([], "next") if len(calls) == 1 else bookmark_page([focal]))
+        if "/TweetDetail?" in request.full_url:
+            return Response(detail)
+        raise AssertionError(request.full_url)
+
+    proxies, waits, articles = [], [], []
+    monkeypatch.setattr(sync, "build_network", lambda proxy: proxies.append(proxy) or open_url)
+    monkeypatch.setattr(sync, "sleep", waits.append)
+
+    def fetch_article(url, _open):
+        articles.append(url)
+        if url.endswith("/article"):
+            raise URLError("unavailable")
+        return "外链正文"
+
+    monkeypatch.setattr(sync, "fetch_external_article", fetch_article)
+    assert sync.main(["--cookie", COOKIE]) == 0
+    assert len(calls) == 3 and len(waits) == 2 and all(0.4 <= delay <= 1.1 for delay in waits)
+    assert proxies == ["http://127.0.0.1:7890"]
+    assert articles == ["https://example.org/article", "https://example.org/backup"]
+    note, = isolated.glob("*.md")
+    assert "Text 2" in note.read_text() and "外链正文" in note.read_text()
+
+
+@pytest.mark.parametrize("failure, code", [(401, 2), (403, 2), (404, 1), (429, 1), (None, 1), ("graphql", 2), ("shape", 1)])
+def test_failures_notify_once_and_do_not_update_state(isolated, monkeypatch, capsys, failure, code):
+    notifications = []
+    monkeypatch.setattr(sync, "notify_failure", notifications.append)
+
+    def open_url(request, timeout):
+        if failure == "graphql":
+            return Response({"errors": [{"code": 32}]})
+        if failure == "shape":
+            return Response({"data": {}})
+        if failure is None:
+            raise URLError("offline")
+        raise HTTPError(request.full_url, failure, "error", {}, None)
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay"]) == code
+    assert len(notifications) == 1
+    assert ("login.sh" in notifications[0]) == (code == 2)
+    assert not isolated.exists() and not sync.STATE_PATH.exists()
+    assert capsys.readouterr().out == ""
+    assert sync.main(["--cookie", COOKIE, "--no-notify", "--no-delay"]) == code
+    assert len(notifications) == 1
+
+
+def test_macos_notification_is_called_safely(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sync.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(sync.subprocess, "run", lambda args, **options: calls.append((args, options)))
+    sync.notify_failure('reason "quoted"')
+    assert len(calls) == 1
+    args, options = calls[0]
+    assert Path(args[0]).name == "osascript" and '"xMarks 同步异常"' in args[2]
+    assert args[-1] == 'reason "quoted"' and options["check"] is False
+    monkeypatch.setattr(sync.platform, "system", lambda: "Linux")
+    sync.notify_failure("ignored")
+    assert len(calls) == 1
+
+
+def test_unavailable_detail_preserves_bookmark(isolated, monkeypatch):
+    result = raw_tweet(80, text="分享文章 https://x.com/i/article/80")
+
+    def open_url(request, timeout):
+        if "/TweetDetail?" in request.full_url:
+            raise HTTPError(request.full_url, 404, "unavailable", {}, None)
+        return Response(bookmark_page([result]))
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay"]) == 0
+    note, = isolated.glob("*.md")
+    assert "分享文章 https://x.com/i/article/80" in note.read_text()
+
+
+def test_cookie_selection_prefers_x_and_invalid_login_preserves_previous(isolated, monkeypatch):
+    import login
+    from playwright import sync_api
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    payload = {"cookies": [
+        {"domain": "fake-x.com", "name": "auth_token", "value": "wrong"},
+        {"domain": ".x.com", "name": "ct0", "value": "x-token"},
+        {"domain": ".twitter.com", "name": "ct0", "value": "old-token"},
+        {"domain": ".x.com", "name": "auth_token", "value": "valid"},
+    ]}
+    assert sync.has_login(sync.storage_cookies(payload))
+    assert sync.cookie_values(sync.storage_cookies(payload)) == {"ct0": "x-token", "auth_token": "valid"}
+    cookie_path = sync.STORAGE_STATE_PATH
+    sync.atomic_json(cookie_path, payload)
+    assert sync.load_cookie_string() == "ct0=x-token; auth_token=valid"
+    assert cookie_path.stat().st_mode & 0o777 == 0o600
+
+    monkeypatch.setattr(login, "STORAGE_STATE_PATH", cookie_path)
+    monkeypatch.setattr(login, "launch_real_chrome", lambda: SimpleNamespace(pid=-1))
+    monkeypatch.setattr(login, "wait_for_port", lambda *args: True)
+    monkeypatch.setattr(login, "wait_for_cdp_json", lambda: True)
+    monkeypatch.setattr(login.os, "getpgid", lambda _: -1)
+    monkeypatch.setattr(login.os, "killpg", lambda *args: None)
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    socket = MagicMock()
+    socket.__enter__.return_value.connect_ex.return_value = 61
+    monkeypatch.setattr(login.socket, "socket", lambda: socket)
+    play = MagicMock()
+    browser = play.__enter__.return_value.chromium.connect_over_cdp.return_value
+    context = MagicMock()
+    browser.contexts = [context]
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: play)
+
+    context.cookies.return_value = []
+    assert login.main() == 1
+    assert json.loads(cookie_path.read_text()) == payload
+    context.cookies.return_value = [payload["cookies"][1], payload["cookies"][3]]
+    assert login.main() == 0
+    assert json.loads(cookie_path.read_text()) == {"cookies": context.cookies.return_value}
+    context.cookies.assert_called_with(["https://x.com/"])
+
+
+def test_short_links_share_cache_and_proxy(isolated, monkeypatch):
+    first = raw_tweet(101, text="参考 https://t.co/shared")
+    second = raw_tweet(102, text="同一地址 https://t.co/shared")
+    short_requests = []
+
+    def open_url(request, timeout):
+        if request.full_url == "https://t.co/shared":
+            short_requests.append(request.get_method())
+            return Response(b"", url="https://example.org/after")
+        return Response(bookmark_page([first, second]))
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay", "--no-fetch-articles"]) == 0
+    assert short_requests == ["HEAD"]
+    assert all("https://example.org/after" in note.read_text() for note in isolated.glob("*.md"))
+
+
+def test_network_uses_environment_proxy_or_config_override(monkeypatch):
+    from xmarks_api import build_network
+
+    monkeypatch.setenv("HTTP_PROXY", "http://env-http.local:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-https.local:8443")
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    handler, = [handler for handler in build_network("").__self__.handlers if hasattr(handler, "proxies")]
+    assert handler.proxies["http"] == "http://env-http.local:8080"
+    assert handler.proxies["https"] == "http://env-https.local:8443"
+    handler, = [handler for handler in build_network("http://config.local:7890").__self__.handlers if hasattr(handler, "proxies")]
+    assert handler.proxies["http"] == handler.proxies["https"] == "http://config.local:7890"
+
+
+def test_never_follow_get_redirect_to_video():
+    from xmarks_api import PreserveHeadRedirect
+
+    redirector = PreserveHeadRedirect()
+    video = "https://example.org/movie.mp4?token=123"
+    head = Request("https://t.co/clip", method="HEAD")
+    get = Request("https://example.org/asset")
+    assert redirector.redirect_request(head, None, 302, "Found", {}, video).get_method() == "HEAD"
+    assert redirector.redirect_request(get, None, 302, "Found", {}, video) is None
+    assert list(sync.external_urls(f"视频 {video}")) == []
+
+
+def test_default_pagination_has_no_200_bookmark_limit(isolated, monkeypatch, capsys):
+    def open_url(request, timeout):
+        variables = json.loads(parse_qs(urlsplit(request.full_url).query)["variables"][0])
+        assert variables["count"] == 20
+        page = int(variables.get("cursor", 0))
+        items = [raw_tweet(tweet_id) for tweet_id in range(page * 20 + 1, page * 20 + 21)]
+        for item in items:
+            item["legacy"]["created_at"] = "2026-01-01"
+        return Response(bookmark_page(items, str(page + 1) if page < 10 else None))
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay"]) == 0
+    assert capsys.readouterr().out == "xMarks: fetched=220 in_window=0 skipped_old=220 skipped_seen=0 wrote=0\n"
+    assert not isolated.exists()
+
+
+def test_queries_use_current_request_shape_without_forwarding_cookies():
+    from xmarks_api import XClient
+
+    requests = []
+
+    def open_url(request, timeout):
+        requests.append(request)
+        if "/Bookmarks?" in request.full_url:
+            return Response(bookmark_page([]))
+        return Response({"data": {"threaded_conversation_with_injections_v2": {"instructions": []}}})
+
+    client = XClient(COOKIE, open_url, lambda: None)
+    client.bookmarks(20, None)
+    client.detail("123")
+    bookmarks, detail = requests
+    assert urlsplit(bookmarks.full_url).path.endswith("/fjf5b5Lu82lYMSBRhppK2g/Bookmarks")
+    assert urlsplit(detail.full_url).path.endswith("/dQDdKtt882nl-Km98FJGSQ/TweetDetail")
+    assert "Cookie" not in bookmarks.headers and bookmarks.unredirected_hdrs["Cookie"] == COOKIE
+    details = parse_qs(urlsplit(detail.full_url).query)
+    assert json.loads(details["features"][0])["articles_preview_enabled"]
+    assert json.loads(details["fieldToggles"][0])["withArticlePlainText"]
+
+
+def test_note_write_failure_leaves_no_partial_note(tmp_path, monkeypatch):
+    import xmarks_notes
+
+    def fail(*args):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(xmarks_notes.os, "link", fail)
+    output = tmp_path / "clips"
+    item = tweet(1, media=[{"url": image("test")["media_url_https"]}])
+
+    def open_image(request, timeout):
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    with pytest.raises(OSError, match="simulated disk failure"):
+        sync.write_notes([item], output, tmp_path, NOW, open_image)
+    assert not list(output.iterdir())
+    assert not list((tmp_path / "100-Attachments/images/2026-12").iterdir())
+
+
+def test_external_article_extracts_html_and_ignores_binary():
+    passage = "This is a full sentence with words and punctuation and enough context to extract. " * 10
+    html = f"<html><head><title>Example</title></head><body><article><p>{passage}</p></article></body></html>".encode()
+    assert passage.strip() in sync.fetch_external_article("https://example.org", lambda *_args, **_kwargs: Response(html, "text/html"))
+    assert sync.fetch_external_article("https://example.org", lambda *_args, **_kwargs: Response(html, "video/mp4")) == ""
+
+
+def test_scripts_use_project_python_rotate_logs_and_return_exit_code(tmp_path):
+    root = Path(__file__).resolve().parent
+    project = tmp_path / "project with spaces"
+    (project / "scripts").mkdir(parents=True)
+    (project / "logs").mkdir()
+    (project / ".venv" / "bin").mkdir(parents=True)
+    for name in ("run-sync.sh", "login.sh"):
+        shutil.copy2(root / "scripts" / name, project / "scripts" / name)
+    executable = project / ".venv" / "bin" / "python"
+    executable.write_text('#!/bin/sh\nprintf "%s:%s:%s\\n" "$XMARKS_HOME" "$1" "$2"\nexit 2\n')
+    executable.chmod(0o700)
+    log = project / "logs" / "sync.log"
+    log.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+    environment = {**os.environ, "XMARKS_HOME": ""}
+    result = subprocess.run([project / "scripts/run-sync.sh", "--no-notify"], capture_output=True, env=environment)
+    assert result.returncode == 2 and result.stdout == b""
+    assert log.with_suffix(".log.1").stat().st_size > 2 * 1024 * 1024
+    assert f"{project.resolve()}:sync.py:--no-notify" in log.read_text()
+    assert "xMarks exit=2" in log.read_text()
+    result = subprocess.run([project / "scripts/login.sh", "example"], capture_output=True, text=True, env=environment)
+    assert result.returncode == 2 and result.stdout.strip() == f"{project.resolve()}:login.py:example"
+
+
+def test_launchd_template_matches_schedule_and_paths():
+    root = Path(__file__).resolve().parent
+    with (root / "launchd/com.winston.xmarks.plist").open("rb") as stream:
+        config = plistlib.load(stream)
+    project = "/Users/winston/Documents/Codes/Projects/xMarks"
+    assert config["Label"] == "com.winston.xmarks"
+    assert config["StartCalendarInterval"] == {"Hour": 13, "Minute": 45}
+    assert config["ProgramArguments"] == [f"{project}/scripts/run-sync.sh"]
+    assert config["StandardOutPath"] == f"{project}/logs/launchd.out.log"
+    assert config["StandardErrorPath"] == f"{project}/logs/launchd.err.log"
+    assert "/usr/bin" in config["EnvironmentVariables"]["PATH"].split(":")

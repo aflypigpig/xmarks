@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive login flow for birdseed using real Chrome + CDP.
+"""Interactive xMarks login using a separate Chrome profile.
 
 Flow:
 - Launch a real Google Chrome with remote debugging enabled
@@ -11,7 +11,6 @@ Supports: macOS, Linux, Windows
 """
 
 from pathlib import Path
-import json
 import os
 import platform
 import signal
@@ -21,18 +20,9 @@ import sys
 import time
 import urllib.request
 
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    print("Playwright is required for login. Install it:")
-    print("  pip install playwright && python -m playwright install chromium")
-    sys.exit(1)
+from sync import DATA_DIR, STORAGE_STATE_PATH, atomic_json, has_login, storage_cookies
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
-DATA_DIR = PROJECT_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-STORAGE_STATE_PATH = DATA_DIR / "storage_state.json"
 CHROME_PROFILE_DIR = DATA_DIR / "chrome-profile"
 CDP_PORT = 9223
 
@@ -93,7 +83,8 @@ def wait_for_cdp_json(timeout: float = 20.0) -> bool:
     url = f"http://127.0.0.1:{CDP_PORT}/json/version"
     while time.time() - start < timeout:
         try:
-            with urllib.request.urlopen(url, timeout=2) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=2) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -115,6 +106,7 @@ def launch_real_chrome() -> subprocess.Popen:
     cmd = [
         str(chrome_path),
         f"--user-data-dir={CHROME_PROFILE_DIR}",
+        "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={CDP_PORT}",
         "--no-first-run",
         "--no-default-browser-check",
@@ -124,45 +116,40 @@ def launch_real_chrome() -> subprocess.Popen:
 
     kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if platform.system() != "Windows":
-        kwargs["preexec_fn"] = os.setsid
+        kwargs["start_new_session"] = True
 
     return subprocess.Popen(cmd, **kwargs)
 
 
 def main() -> int:
-    print("🐦 birdseed login")
-    print(f"   Chrome profile: {CHROME_PROFILE_DIR}")
-    print(f"   Storage state → {STORAGE_STATE_PATH}")
-    print()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("请安装登录所需依赖：.venv/bin/python -m pip install -e '.[login]'", file=sys.stderr)
+        return 1
 
+    with socket.socket() as port_check:
+        if port_check.connect_ex(("127.0.0.1", CDP_PORT)) == 0:
+            print(f"本机端口 {CDP_PORT} 已被占用；请关闭上一次 xMarks 登录窗口后重试。", file=sys.stderr)
+            return 1
+
+    print("xMarks 登录")
     proc = launch_real_chrome()
     try:
         if not wait_for_port("127.0.0.1", CDP_PORT) or not wait_for_cdp_json():
-            raise SystemExit("Chrome remote debugging endpoint did not become ready.")
+            raise SystemExit("Chrome 未能准备好登录窗口。")
 
-        print("Chrome is ready. Please log in to X manually.")
-        print("(Google sign-in and MFA are supported.)")
-        input("\n→ After your bookmarks page is fully visible, press Enter here…\n")
-
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            context.storage_state(path=str(STORAGE_STATE_PATH))
+        input("请在 Chrome 中登录 X，看到收藏页后在此按回车：")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
+            payload = {"cookies": browser.contexts[0].cookies(["https://x.com/"])} if browser.contexts else {}
             browser.close()
-
-        if STORAGE_STATE_PATH.exists():
-            STORAGE_STATE_PATH.chmod(0o600)
-            try:
-                payload = json.loads(STORAGE_STATE_PATH.read_text(encoding="utf-8"))
-                cookies = len(payload.get("cookies", []))
-                print(f"\n✅ Login saved! ({cookies} cookies captured)")
-                print(f"   You can now run: python3 sync.py")
-            except Exception:
-                print("\n✅ Login saved!")
-            return 0
-
-        print("❌ Failed to save storage state.", file=sys.stderr)
-        return 1
+        if not has_login(storage_cookies(payload)):
+            print("未检测到有效登录；原有凭据未修改。", file=sys.stderr)
+            return 1
+        atomic_json(STORAGE_STATE_PATH, payload)
+        print("登录凭据已保存。可运行 scripts/run-sync.sh。")
+        return 0
     finally:
         try:
             if platform.system() == "Windows":

@@ -7,6 +7,7 @@ data/state.json
 
 # User config
 data/config.json
+logs/
 
 # Python
 __pycache__/
@@ -15,6 +16,7 @@ __pycache__/
 .venv/
 venv/
 *.egg-info/
+.pytest_cache/
 
 # OS
 .DS_Store
