@@ -5,7 +5,8 @@ description = "Incrementally sync X bookmarks to an Obsidian vault."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
-    { name = "Kiro Zeng" }
+    { name = "Kiro Zeng" },
+    { name = "aflypigpig" },
 ]
 requires-python = ">=3.9"
 keywords = ["twitter", "x", "bookmarks", "obsidian", "markdown", "sync"]
@@ -30,6 +31,8 @@ login = ["playwright>=1.40"]
 test = ["pytest>=8", "playwright>=1.40"]
 
 [project.urls]
+Homepage = "https://github.com/aflypigpig/xmarks"
+Repository = "https://github.com/aflypigpig/xmarks"
 Upstream = "https://github.com/kirozeng/birdseed"
 
 [project.scripts]
@@ -41,4 +44,4 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["sync", "login", "xmarks_api", "xmarks_notes"]
+py-modules = ["sync", "login", "xmarks_api", "xmarks_markdown", "xmarks_notes"]

@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.winston.xmarks</string>
+    <string>com.xmarks.sync</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/winston/Documents/Codes/Projects/xMarks/scripts/run-sync.sh</string>
+        <string>/path/to/xMarks/scripts/run-sync.sh</string>
     </array>
     <key>StartCalendarInterval</key>
     <dict>
@@ -16,9 +16,9 @@
         <integer>45</integer>
     </dict>
     <key>StandardOutPath</key>
-    <string>/Users/winston/Documents/Codes/Projects/xMarks/logs/launchd.out.log</string>
+    <string>/path/to/xMarks/logs/launchd.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/winston/Documents/Codes/Projects/xMarks/logs/launchd.err.log</string>
+    <string>/path/to/xMarks/logs/launchd.err.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>

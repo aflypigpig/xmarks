@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync X bookmarks into the Obsidian life vault."""
+"""Sync X bookmarks into an Obsidian vault."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ DATA_DIR = Path(os.environ.get("XMARKS_HOME") or (PROJECT_DIR if (PROJECT_DIR / 
 STATE_PATH = DATA_DIR / "state.json"
 CONFIG_PATH = DATA_DIR / "config.json"
 STORAGE_STATE_PATH = DATA_DIR / "storage_state.json"
-DEFAULT_VAULT = Path("/Users/winston/Documents/Obsidian Vault/winston")
+DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"
 DEFAULT_OUTPUT = Path("00-raw/Clippings")
 MAX_ARTICLE_BYTES = 5 * 1024 * 1024
 SKIP_ARTICLE_DOMAINS = X_DOMAINS | {"t.co", "youtube.com", "youtu.be", "instagram.com", "github.com", "twimg.com"}

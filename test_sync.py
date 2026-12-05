@@ -40,6 +40,10 @@ def test_local_date_and_readable_title():
     assert sync.sanitize_filename(" -a#^[]|*\\<>:?/\n\x00\u200b-  好，- ") == "a-好，"
 
 
+def test_default_vault_is_relative_to_home():
+    assert sync.DEFAULT_VAULT == Path.home() / "Documents" / "Obsidian Vault"
+
+
 def test_filename_omits_unsupported_unicode():
     assert sync.sanitize_filename("\U0001faea\U0001faea人才啊！！！") == "人才啊！！！"
     unsupported = "\x01\u200d\ud800\ue000\u0378\u2028\u2029\U0001f600"
@@ -586,7 +590,7 @@ def test_failures_notify_once_and_do_not_update_state(isolated, monkeypatch, cap
             return Response({"data": {}})
         if failure is None:
             raise URLError("offline")
-        raise HTTPError(request.full_url, failure, "error", {}, None)
+        raise HTTPError(request.full_url, failure, "error", {}, io.BytesIO())
 
     monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
     assert sync.main(["--cookie", COOKIE, "--no-delay"]) == code
@@ -620,7 +624,7 @@ def test_failed_detail_preserves_bookmark_and_continues(isolated, monkeypatch, c
     def open_url(request, timeout):
         if "/TweetDetail?" in request.full_url:
             attempts.append(request.full_url)
-            raise HTTPError(request.full_url, status, "unavailable", {}, None)
+            raise HTTPError(request.full_url, status, "unavailable", {}, io.BytesIO())
         return Response(bookmark_page([result, raw_tweet(81)]))
 
     monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
@@ -643,7 +647,7 @@ def test_sync_checkpoints_note_and_attachment_before_next_detail(isolated, monke
             return Response(bookmark_page(items))
         if "/TweetDetail?" in request.full_url:
             checkpoints.append(sync.STATE_PATH.read_text() if sync.STATE_PATH.exists() else None)
-            raise HTTPError(request.full_url, 401, "unauthorized", {}, None)
+            raise HTTPError(request.full_url, 401, "unauthorized", {}, io.BytesIO())
         return Response(image_bytes, "image/jpeg", request.full_url)
 
     monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
@@ -803,7 +807,7 @@ def test_fetch_retries_temporary_errors(failure):
         attempts.append(request.full_url)
         if len(attempts) <= 2:
             if isinstance(failure, int):
-                raise HTTPError(request.full_url, failure, "temporary failure", {}, None)
+                raise HTTPError(request.full_url, failure, "temporary failure", {}, io.BytesIO())
             raise failure("temporary failure")
         return Response({"data": {"ok": True}})
 
@@ -825,7 +829,7 @@ def test_fetch_does_not_retry_permanent_http_errors(operation, status, expected)
 
     def open_url(request, timeout):
         attempts.append(request.full_url)
-        raise HTTPError(request.full_url, status, "permanent failure", {}, None)
+        raise HTTPError(request.full_url, status, "permanent failure", {}, io.BytesIO())
 
     def no_wait(seconds):
         pytest.fail(f"unexpected retry delay: {seconds}")
@@ -958,10 +962,10 @@ def test_scripts_use_project_python_rotate_logs_and_return_exit_code(tmp_path):
 
 def test_launchd_template_matches_schedule_and_paths():
     root = Path(__file__).resolve().parent
-    with (root / "launchd/com.winston.xmarks.plist").open("rb") as stream:
+    with (root / "launchd/com.xmarks.sync.plist.example").open("rb") as stream:
         config = plistlib.load(stream)
-    project = "/Users/winston/Documents/Codes/Projects/xMarks"
-    assert config["Label"] == "com.winston.xmarks"
+    project = "/path/to/xMarks"
+    assert config["Label"] == "com.xmarks.sync"
     assert config["StartCalendarInterval"] == {"Hour": 13, "Minute": 45}
     assert config["ProgramArguments"] == [f"{project}/scripts/run-sync.sh"]
     assert config["StandardOutPath"] == f"{project}/logs/launchd.out.log"

@@ -19,7 +19,7 @@ labels: bug
 **Environment**
 - OS: (e.g. macOS 15, Ubuntu 24.04, Windows 11)
 - Python version: (run `python3 --version`)
-- birdseed version: (run `git log --oneline -1`)
+- xMarks version: (run `git log --oneline -1`)
 
 **Error output**
 ```
