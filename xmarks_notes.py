@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -14,13 +15,13 @@ from urllib.request import Request
 import yaml
 
 from xmarks_api import SHANGHAI, is_video_url, parse_timestamp
+from xmarks_markdown import body_tweets, markdown_url, note_media, render_tweet
 
 
 log = logging.getLogger("xmarks")
 INVALID_FILENAME = frozenset('#^[]|*\\<>:?/"')
 INVALID_FILENAME_CATEGORIES = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
 URL_RE = re.compile(r"https?://\S+")
-MEDIA_LINK_RE = re.compile(r"https?://(?:www\.)?(?:x|twitter)\.com/\S+/(?:photo|video)/\d+")
 REPLY_PREFIX_RE = re.compile(r"^(?:(?:Replying to|回复)\s+)?@\w+(?:[:：]\s*|\s+|$)", re.I)
 IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/avif": "avif"}
 MAX_IMAGE_BYTES = 30 * 1024 * 1024
@@ -89,10 +90,6 @@ def _note_id(frontmatter):
 
 def scan_note_ids(output_dir):
     return {tweet_id for path in output_dir.glob("*.md") if (tweet_id := _note_id(read_frontmatter(path)))}
-
-
-def _plain_body(text):
-    return MEDIA_LINK_RE.sub("", text or "").strip()
 
 
 def _note_title(item):
@@ -167,23 +164,40 @@ def _download_image(urls, open_url):
     return None
 
 
+def _image_key(candidates):
+    original = candidates[0]
+    parsed = urlsplit(original)
+    if parsed.hostname == "pbs.twimg.com" and parsed.path.startswith("/media/"):
+        path = re.sub(r"\.(?:jpe?g|png|webp|gif|avif)$", "", parsed.path, flags=re.I)
+        return f"https://pbs.twimg.com{path}"
+    return original
+
+
 def _save_attachments(item, note, vault_dir, synced_at, open_url, created_paths):
     if open_url is None:
-        return []
+        return {}
     folder = vault_dir / "100-Attachments" / "images" / synced_at.strftime("%Y-%m")
     basename = f"{note.stem}-{synced_at:%Y%m%d-%H%M}"
-    used = set()
-    names = []
+    images = {}
+    attempted = set()
     counter = 0
-    for media in item.get("media", []):
+    for media in note_media(item):
+        url = media.get("url") or ""
         try:
-            candidates = _image_candidates(media.get("url") or "")
+            candidates = _image_candidates(url)
         except ValueError:
             continue
-        if not candidates or candidates[0] in used:
+        if not candidates:
             continue
-        used.add(candidates[0])
-        image = _download_image(candidates, open_url)
+        key = _image_key(candidates)
+        if key in images:
+            images.update(dict.fromkeys(candidates, images[key]))
+            continue
+        new_candidates = [candidate for candidate in candidates if candidate not in attempted]
+        if not new_candidates:
+            continue
+        attempted.update(new_candidates)
+        image = _download_image(new_candidates, open_url)
         if not image:
             continue
         extension, data = image
@@ -199,9 +213,48 @@ def _save_attachments(item, note, vault_dir, synced_at, open_url, created_paths)
                     stream.write(data)
             except FileExistsError:
                 continue
-            names.append(name)
+            images.update(dict.fromkeys([key, *candidates], name))
             break
-    return names
+    return images
+
+
+def _render_note_body(item, images):
+    saved = images if isinstance(images, Mapping) else {}
+    names = saved.values() if isinstance(images, Mapping) else images
+    bare_filenames = bool(images) and not isinstance(images, Mapping)
+    used_images = set()
+    used_urls = set()
+    used_videos = set()
+
+    def render_media(media):
+        lines = []
+        url = media.get("url") or ""
+        try:
+            candidates = _image_candidates(url)
+        except ValueError:
+            candidates = []
+        if candidates:
+            key = _image_key(candidates)
+            filename = next((saved[alias] for alias in [key, *candidates] if alias in saved), None)
+            if filename and filename not in used_images and key not in used_urls:
+                lines.append(f"![[{filename}]]")
+                used_images.add(filename)
+                used_urls.add(key)
+            elif not filename and not bare_filenames and key not in used_urls and (target := markdown_url(url)):
+                lines.append(f"![]({target})")
+                used_urls.add(key)
+        if (video := markdown_url(media.get("videoUrl"))) and video not in used_videos:
+            lines.append(f"> 视频原链接：{video}")
+            used_videos.add(video)
+        return "\n".join(lines)
+
+    embedded = item.get("embeddedTweets") or {}
+    tweets = [block for tweet in body_tweets(item) if (block := render_tweet(tweet, embedded, render_media))]
+    body = ["\n\n---\n\n".join(tweets)]
+    if item.get("articleText"):
+        body.append(f"**外链正文**\n\n{item['articleText']}")
+    body.extend(f"![[{name}]]" for name in dict.fromkeys(names or []) if name not in used_images)
+    return "\n\n".join(block for block in body if block)
 
 
 def build_note(item, synced_at, images):
@@ -227,18 +280,7 @@ def build_note(item, synced_at, images):
         properties.append(f"{key}: {scalar.splitlines()[0]}")
     frontmatter = ["---", *properties, "tags:", "  - x", "  - Twitter", "  - bookmark", "---"]
 
-    body = [_plain_body(item.get("fullText"))]
-    if item.get("articleText"):
-        body.append(f"**外链正文**\n\n{item['articleText']}")
-    if (quote := item.get("quotedTweet")):
-        quote_text = "\n".join(f"> {line}" for line in _plain_body(quote.get("text")).splitlines())
-        body.append(f"**引用推文**\n\n> {quote['url']}" + (f"\n{quote_text}" if quote_text else ""))
-    videos = list(dict.fromkeys(media["videoUrl"] for media in item.get("media", []) if media.get("videoUrl")))
-    if videos:
-        body.append("**视频 / GIF**\n\n" + "\n".join(f"- {link}" for link in [item["url"], *videos]))
-    if images:
-        body.append("\n\n".join(f"![[{name}]]" for name in images))
-    return "\n".join(frontmatter) + "\n\n" + "\n\n".join(block for block in body if block) + "\n"
+    return "\n".join(frontmatter) + "\n\n" + _render_note_body(item, images) + "\n"
 
 
 def write_notes(items, output_dir, vault_dir, synced_at, open_url):

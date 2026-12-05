@@ -24,6 +24,7 @@ from xmarks_api import (
     SHANGHAI, TCO_RE, USER_AGENT, AuthError, DetailUnavailable, SyncError, XClient, build_network,
     cookie_values, is_video_url, merge_detail, needs_detail,
 )
+from xmarks_markdown import body_tweets, entity_map, tweet_blocks
 from xmarks_notes import (
     URL_RE, X_DOMAINS, clean_title, generate_moc, parse_twitter_date,
     read_frontmatter, sanitize_filename, scan_note_ids, write_notes,
@@ -222,6 +223,31 @@ def enrich_items(items, client, open_url, fetch_articles):
         _enrich_item(item, client, open_url, fetch_articles, cache)
 
 
+def _expand_tweet_links(tweet, open_url, cache):
+    for key in ("fullText", "text"):
+        if tweet.get(key):
+            tweet[key] = resolve_short_links(tweet[key], open_url, cache)
+    if note_text := tweet.get("noteText"):
+        targets = tweet.get("noteLinkTargets") or {}
+        tweet["noteLinkTargets"] = {
+            url: resolve_short_links(targets.get(url, url), open_url, cache)
+            for url in dict.fromkeys(TCO_RE.findall(note_text))
+        }
+    for entity in entity_map(tweet.get("articleContent")).values():
+        if str(entity.get("type") or "").upper() == "LINK":
+            data = entity.get("data") or {}
+            if data.get("url"):
+                data["url"] = resolve_short_links(data["url"], open_url, cache)
+    if blocks := tweet_blocks(tweet):
+        tweet["articleLinkTargets"] = {
+            url: resolve_short_links(url, open_url, cache)
+            for url in dict.fromkeys(url for block in blocks if block.get("type") not in {"atomic", "code-block"}
+                                     for url in TCO_RE.findall(block.get("text") or ""))
+        }
+    if quote := tweet.get("quotedTweet"):
+        _expand_tweet_links(quote, open_url, cache)
+
+
 def _enrich_item(item, client, open_url, fetch_articles, cache):
     details = needs_detail(item)
     item["fullText"] = resolve_short_links(item["fullText"], open_url, cache)
@@ -234,10 +260,16 @@ def _enrich_item(item, client, open_url, fetch_articles, cache):
             log.warning("%s，已保留原推 %s", error, item["tweetId"])
         else:
             merge_detail(item, detail)
-        item["fullText"] = resolve_short_links(item["fullText"], open_url, cache)
-    if not fetch_articles:
+    _expand_tweet_links(item, open_url, cache)
+    for tweet in item.get("threadTweets") or []:
+        _expand_tweet_links(tweet, open_url, cache)
+    for tweet in (item.get("embeddedTweets") or {}).values():
+        _expand_tweet_links(tweet, open_url, cache)
+    if not fetch_articles or item.get("hasArticleText") or item.get("articleContent"):
         return
-    for index, url in enumerate(external_urls(item["fullText"])):
+    text = "\n\n".join(tweet["fullText"] for tweet in body_tweets(item)
+                       if not (tweet.get("hasArticleText") or tweet.get("articleContent")))
+    for index, url in enumerate(external_urls(text)):
         if index == 3:
             break
         try:

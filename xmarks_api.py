@@ -56,7 +56,7 @@ GRAPHQL_FEATURES = {
     "standardized_nudges_misinfo": True,
     "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
     "longform_notetweets_rich_text_read_enabled": True,
-    "longform_notetweets_inline_media_enabled": False,
+    "longform_notetweets_inline_media_enabled": True,
     "responsive_web_nested_quote_preview_enabled": True,
     "responsive_web_grok_image_annotation_enabled": True,
     "responsive_web_grok_imagine_annotation_enabled": True,
@@ -262,27 +262,30 @@ def _video_url(media):
 def _media_item(media):
     if not isinstance(media, dict):
         return None
+    wrapper = media
     media = nested(media, "media_result", "result") or media.get("media") or media
     info = media.get("media_info") or {}
     url = (media.get("media_url_https") or info.get("original_img_url") or
-           media.get("original_img_url") or info.get("preview_image_url") or info.get("image_url"))
+           media.get("original_img_url") or nested(info, "preview_image", "original_img_url") or
+           nested(media, "preview_image", "original_img_url") or info.get("preview_image_url") or info.get("image_url"))
     video = _video_url(media) or _video_url(info)
-    return {"url": url, "videoUrl": video} if url or video else None
+    media_id = media.get("media_id") or media.get("id_str") or wrapper.get("media_id") or wrapper.get("id_str")
+    kind = "video" if video or info.get("__typename") in {"ApiVideo", "ApiGif"} else "image"
+    return {"url": url, "videoUrl": video, "mediaId": str(media_id or ""), "type": kind} if url or video else None
 
 
 def _article_media(article):
     entities = article.get("media_entities") or []
     if isinstance(entities, dict):
         entities = entities.get("media") or list(entities.values())
-    return [entry for entry in [article.get("cover_media"), *entities] if isinstance(entry, dict)]
+    return [item for entry in entities if (item := _media_item(entry))]
 
 
-def _expand_entity_urls(text, *entity_sets):
-    mapping = {
+def _entity_urls(*entity_sets):
+    return {
         entity["url"]: entity["expanded_url"] for entities in entity_sets
         for entity in (entities or {}).get("urls", []) if entity.get("url") and entity.get("expanded_url")
     }
-    return TCO_RE.sub(lambda match: mapping.get(match.group(), match.group()), text)
 
 
 def parse_tweet(result, include_quote=True):
@@ -302,16 +305,18 @@ def parse_tweet(result, include_quote=True):
     note = nested(result, "note_tweet", "note_tweet_results", "result") or {}
     article = nested(result, "article", "article_results", "result") or {}
     entities = legacy.get("entities") or {}
-    text = _expand_entity_urls(note.get("text") or legacy.get("full_text") or "", entities, note.get("entity_set"))
+    note_text = note.get("text") or ""
+    link_targets = _entity_urls(entities, note.get("entity_set"))
+    text = TCO_RE.sub(lambda match: link_targets.get(match.group(), match.group()), note_text or legacy.get("full_text") or "")
     article_url = X_ARTICLE_RE.search(text)
     article_id = str(article.get("rest_id") or "")
     blocks = nested(article, "content_state", "blocks") or []
     article_text = article.get("plain_text") or "\n\n".join(block.get("text", "") for block in blocks).strip()
     media_entries = (legacy.get("extended_entities") or {}).get("media") or entities.get("media") or []
-    media = [item for entry in [*media_entries, *_article_media(article)] if (item := _media_item(entry))]
+    media = [item for entry in media_entries if (item := _media_item(entry))]
+    cover = _media_item(article.get("cover_media"))
+    article_media = _article_media(article)
     quote = parse_tweet(nested(result, "quoted_status_result", "result"), include_quote=False) if include_quote else None
-    if quote:
-        media.extend(quote["media"])
     reply_handle = legacy.get("in_reply_to_screen_name") or ""
     parent = legacy.get("in_reply_to_status_id_str")
     return {
@@ -323,12 +328,20 @@ def parse_tweet(result, include_quote=True):
         "fullText": article_text or text or article.get("preview_text") or "",
         "articleTitle": article.get("title") or "",
         "articleSourceUrl": article_url.group() if article_url else (f"https://x.com/i/article/{article_id}" if article_id.isdecimal() else ""),
+        "articleContent": article.get("content_state"),
+        "articleCoverMedia": cover,
+        "articleMedia": article_media,
+        "articleMediaById": {entry["mediaId"]: entry for entry in article_media if entry["mediaId"]},
         "hasArticle": bool(article),
         "hasArticleText": bool(article_text),
-        "hasLongText": bool(note.get("text")),
-        "media": media,
+        "hasLongText": bool(note_text),
+        "noteText": note_text,
+        "noteLinkTargets": link_targets if note_text else {},
+        "noteRichtext": nested(note, "richtext", "richtext_tags") or [],
+        "noteInlineMedia": nested(note, "media", "inline_media") or [],
+        "media": [*media, *([cover] if cover else []), *article_media],
         "metrics": {"likes": legacy.get("favorite_count", 0), "retweets": legacy.get("retweet_count", 0), "replies": legacy.get("reply_count", 0)},
-        "quotedTweet": {"text": quote["fullText"], "url": quote["url"], "authorHandle": quote["authorHandle"]} if quote else None,
+        "quotedTweet": {**quote, "text": quote["fullText"]} if quote else None,
         "isReplyToSelf": bool(parent and handle and reply_handle.casefold() == handle.casefold()),
         "inReplyToStatusId": str(parent) if parent else None,
         "conversationId": str(legacy.get("conversation_id_str") or tweet_id),
@@ -337,24 +350,39 @@ def parse_tweet(result, include_quote=True):
 
 def needs_detail(item):
     text = item["fullText"].strip()
+    quote = item.get("quotedTweet") or {}
     return bool(
         item.get("isReplyToSelf") or (item.get("metrics", {}).get("replies") and THREAD_RE.search(text))
-        or item.get("hasArticle") or X_ARTICLE_RE.search(text) or TCO_RE.fullmatch(text)
+        or item.get("hasArticle")
+        or (quote.get("hasArticle") and not quote.get("articleContent"))
+        or X_ARTICLE_RE.search(text) or TCO_RE.fullmatch(text)
     )
 
 
 def merge_detail(item, tweets):
     focal_id = item["tweetId"]
     by_id = {tweet["tweetId"]: tweet for tweet in tweets}
+    item["embeddedTweets"] = {
+        tweet_id: {key: tweet.get(key, "") for key in ("url", "authorName", "authorHandle", "fullText")}
+        for tweet_id, tweet in by_id.items()
+    }
     focal = by_id.get(focal_id)
     if focal is not None:
         media = {(entry.get("url"), entry.get("videoUrl")): entry for entry in [*item["media"], *focal["media"]]}
         item["media"] = list(media.values())
-        for key in ("articleTitle", "articleSourceUrl", "quotedTweet", "inReplyToStatusId", "conversationId", "authorHandle"):
+        for key in ("articleTitle", "articleSourceUrl", "articleContent", "articleCoverMedia", "articleMedia", "articleMediaById",
+                    "quotedTweet", "inReplyToStatusId", "conversationId", "authorHandle"):
             if focal.get(key):
                 item[key] = focal[key]
-        if focal["hasArticleText"] or (focal["hasLongText"] and not item.get("hasArticleText")) or not item["fullText"]:
+        if focal.get("hasArticleText") or (focal.get("hasLongText") and not item.get("hasArticleText")) or not item["fullText"]:
             item["fullText"] = focal["fullText"]
+        if focal.get("noteText"):
+            same_note = item.get("noteText") == focal["noteText"]
+            for key in ("noteText", "noteLinkTargets", "noteRichtext", "noteInlineMedia", "hasLongText"):
+                if focal[key] or not same_note:
+                    item[key] = focal[key]
+        for key in ("hasArticle", "hasArticleText"):
+            item[key] = bool(item.get(key) or focal.get(key))
     handle = item.get("authorHandle", "").casefold()
     if not handle or not item.get("conversationId"):
         return
@@ -381,5 +409,8 @@ def merge_detail(item, tweets):
             return parse_timestamp(item["postedAt"]), int(tweet["tweetId"])
 
     thread = sorted((candidates[tweet_id] for tweet_id in connected), key=timestamp)
+    if len(thread) > 1:
+        item["threadTweets"] = [{key: value for key, value in tweet.items() if key not in {"threadTweets", "embeddedTweets"}}
+                                for tweet in thread]
     item["fullText"] = "\n\n".join(tweet["fullText"] for tweet in thread if tweet["fullText"])
     item["media"] = [media for tweet in thread for media in tweet["media"]]

@@ -145,8 +145,10 @@ def test_detail_combines_connected_self_replies_and_all_media():
     bookmark = parse_tweet(focal)
     merge_detail(bookmark, detail_tweets(payload))
     assert bookmark["fullText"] == "1/ 主题 🧵\n\n完整长推正文\n\n完整长文章节"
-    assert [url[:url.index(".jpg")].rsplit("/", 1)[1] for url in (media["url"] for media in bookmark["media"])] == ["quote", "reply", "cover", "inline"]
+    assert [url[:url.index(".jpg")].rsplit("/", 1)[1] for url in (media["url"] for media in bookmark["media"])] == ["reply", "cover", "inline"]
     assert bookmark["quotedTweet"]["url"].endswith("/status/9")
+    assert bookmark["quotedTweet"]["media"][0]["url"] == image("quote")["media_url_https"]
+    assert [item["tweetId"] for item in bookmark["threadTweets"]] == ["1", "2", "3"]
 
 
 def test_detail_uses_focal_article_and_detects_thread_signals():
@@ -192,6 +194,204 @@ class Response(io.BytesIO):
 
     def geturl(self):
         return self.url
+
+
+def draft_range(text, fragment, **fields):
+    start = text.index(fragment)
+    return {"offset": len(text[:start].encode("utf-16-le")) // 2,
+            "length": len(fragment.encode("utf-16-le")) // 2, **fields}
+
+
+def test_article_renders_draft_blocks_and_downloads_in_reading_order(tmp_path):
+    from xmarks_api import merge_detail, parse_tweet
+
+    paragraph = "😀 中文 Bold  Italic strike code 链接"
+    nested_link = "Link Bold and bold link"
+    def block(text, kind="unstyled", **fields):
+        return {"type": kind, "text": text, **fields}
+
+    def atomic(*keys):
+        return block(" ", "atomic", entityRanges=[{"key": key} for key in keys])
+
+    target = "https://example.org/reference"
+    entities = [
+        ("LINK", {"url": target, "title": "资料"}),
+        ("MEDIA", {"mediaItems": [{"mediaId": "12"}], "caption": "中文图注"}),
+        ("MEDIA", {"mediaItems": [{"mediaId": "11"}]}),
+        ("MARKDOWN", {"markdown": " \n```text\n完整提示词\n```\n "}),
+        ("TWEET", {"tweetId": "90"}),
+        ("TWEET", {"tweetId": "91"}),
+        ("DIVIDER", {}),
+    ]
+    state = {
+        "entityMap": [{"key": str(index), "value": {"type": kind, "data": data}}
+                      for index, (kind, data) in enumerate(entities)],
+        "blocks": [
+            block("一级", "header-one"), block("二级", "header-two"), block("三级", "header-three"),
+            block(paragraph, inlineStyleRanges=[draft_range(paragraph, fragment, style=style) for fragment, style in
+                  [("Bold ", "Bold"), (" Italic", "ITALIC"), ("strike", "STRIKETHROUGH"), ("code", "CODE"), (" ", "BOLD")]],
+                  entityRanges=[draft_range(paragraph, "链接", key=0)]),
+            block(nested_link, inlineStyleRanges=[draft_range(nested_link, fragment, style="BOLD") for fragment in
+                  ("Bold", "bold link")], entityRanges=[draft_range(nested_link, fragment, key=0) for fragment in ("Link Bold", "link")]),
+            atomic(1), block("列表"), block("项目甲", "unordered-list-item"),
+            block("项目乙", "unordered-list-item", depth=1), block("编号甲", "ordered-list-item"),
+            block("子项", "ordered-list-item", depth=1), block("编号乙", "ordered-list-item"),
+            block("新子项", "ordered-list-item", depth=1), block("引文甲", "blockquote"), block("引文乙", "blockquote"),
+            block("print(1)", "code-block", data={"language": "python"}), block("print(2)", "code-block"),
+            atomic(2), atomic(3), atomic(4), atomic(5), atomic(6), atomic(0), block("收尾"),
+        ],
+    }
+    video_url = "https://video.twimg.com/example.mp4"
+    video = {"media_id": "11", "media_info": {"__typename": "ApiVideo",
+             "preview_image": {"original_img_url": "https://pbs.twimg.com/ext_tw_video_thumb/example.jpg"},
+             "variants": [{"content_type": "video/mp4", "url": video_url}]}}
+    article = {"title": "文章标题", "plain_text": "仅用于回退", "content_state": state,
+               "cover_media": image("cover", media_id="10"),
+               "media_entities": [video, image("unused", media_id="13"), image("inline", media_id="12")]}
+    item = parse_tweet(raw_tweet(1, media=[image("main"), {
+                       "media_url_https": "https://pbs.twimg.com/media/inline?format=jpg&name=large"}],
+                       article={"article_results": {"result": article}}))
+    assert item["articleContent"] == state
+    assert item["fullText"] == "仅用于回退"
+    assert item["articleMediaById"]["11"]["type"] == "video"
+    merge_detail(item, [parse_tweet(raw_tweet(90, author="guest", text="嵌入正文"))])
+    requests = []
+
+    def open_image(request, timeout):
+        requests.append(Path(urlsplit(request.full_url).path).stem)
+        assert request.full_url != video_url
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    (path,), failed = sync.write_notes([item], tmp_path / "notes", tmp_path, NOW, open_image)
+    assert failed == 0
+    assert requests == ["cover", "inline", "example", "unused", "main"]
+    note = path.read_text()
+    names = [f"{path.stem}-20261205-1345{suffix}.jpg" for suffix in ("", " 1", " 2", " 3", " 4")]
+    cover, illustration, preview, unused, main = [f"![[{name}]]" for name in names]
+    assert f"## 文章标题\n\n{cover}\n\n# 一级\n\n## 二级\n\n### 三级" in note
+    assert f"😀 中文 **Bold**  *Italic* ~~strike~~ `code` [链接]({target})" in note
+    assert f"[Link **Bold**]({target}) and **bold [link]({target})**" in note
+    assert f"{illustration}\n*中文图注*\n\n列表" in note
+    assert "- 项目甲\n  - 项目乙\n1. 编号甲\n  1. 子项\n2. 编号乙\n  1. 新子项" in note
+    assert "> 引文甲\n> 引文乙\n\n```python\nprint(1)\nprint(2)\n```" in note
+    assert f"{preview}\n> 视频原链接：{video_url}\n\n```text\n完整提示词\n```" in note
+    assert "guest" in note and "> 嵌入正文" in note
+    assert f"> 嵌入推文：https://x.com/i/status/91\n\n---\n\n[资料]({target})\n\n收尾\n\n{unused}\n\n{main}" in note
+    assert all(note.count(f"![[{name}]]") == 1 for name in names)
+
+
+def test_thread_and_quoted_article_keep_their_own_images(tmp_path):
+    from xmarks_api import merge_detail, parse_tweet
+
+    first = parse_tweet(raw_tweet(1, text="第一条", media=[image("first", id_str="42")]))
+    quote = raw_tweet(8, author="guest", media=[image("quote")], article={"article_results": {"result": {
+        "title": "引用长文", "content_state": {"blocks": [{"text": "引用正文"}]},
+        "cover_media": image("quote-cover"),
+    }}})
+    second = parse_tweet(raw_tweet(2, parent=1, text="第二条", media=[image("second")], quoted_status_result={"result": quote}))
+    merge_detail(first, [second, first])
+    requests = []
+
+    def open_image(request, timeout):
+        requests.append(Path(urlsplit(request.full_url).path).stem)
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    (path,), failed = sync.write_notes([first], tmp_path / "notes", tmp_path, NOW, open_image)
+    assert failed == 0
+    assert requests == ["first", "second", "quote-cover", "quote"]
+    base = f"{path.stem}-20261205-1345"
+    note = path.read_text()
+    assert f"第一条\n\n![[{base}.jpg]]\n\n---\n\n第二条\n\n![[{base} 1.jpg]]" in note
+    assert f"> ## 引用长文\n>\n> ![[{base} 2.jpg]]\n>\n> 引用正文\n>\n> ![[{base} 3.jpg]]" in note
+    assert all(note.count(f"![[{base}{suffix}.jpg]]") == 1 for suffix in ("", " 1", " 2", " 3"))
+
+
+def test_note_tweet_inline_media_and_styles_survive_short_link_expansion(tmp_path):
+    from xmarks_api import parse_tweet
+
+    text = "😀 https://t.co/ref 粗体\n\n第二段斜体"
+    item = parse_tweet(raw_tweet(1, note_tweet={"note_tweet_results": {"result": {
+        "text": text, "entity_set": {"urls": [{"url": "https://t.co/ref", "expanded_url": "https://example.org/reference"}]},
+        "richtext": {"richtext_tags": [{"from_index": text.index(word), "to_index": text.index(word) + len(word),
+                                      "richtext_types": [style]} for word, style in [("粗体", "Bold"), ("斜体", "Italic")]]},
+        "media": {"inline_media": [{"media_id": "45", "index": text.index("第二段")}]},
+    }}}, media=[image("other", id_str="46"), image("inline", id_str="45")]))
+    requests = []
+
+    def open_image(request, timeout):
+        requests.append(Path(urlsplit(request.full_url).path).stem)
+        return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+    (path,), failed = sync.write_notes([item], tmp_path / "notes", tmp_path, NOW, open_image)
+    assert failed == 0
+    assert requests == ["inline", "other"]
+    base = f"{path.stem}-20261205-1345"
+    assert f"😀 https://example.org/reference **粗体**\n\n![[{base}.jpg]]\n\n第二段*斜体*\n\n![[{base} 1.jpg]]" in path.read_text()
+
+
+def test_sync_expands_structured_links_without_fetching_external_article(monkeypatch):
+    from xmarks_api import needs_detail, parse_tweet
+
+    short = "https://t.co/ref"
+    target = "https://example.org/actual"
+    state = {"blocks": [{"text": "参考", "entityRanges": [{"offset": 0, "length": 2, "key": 0}]},
+                        {"text": f"附录 {short}"}, {"type": "code-block", "text": short}],
+             "entityMap": {"0": {"type": "LINK", "data": {"url": short}}}}
+    bookmark = parse_tweet(raw_tweet(1, article={"article_results": {"result": {"title": "文章", "plain_text": target}}}))
+    assert needs_detail(bookmark)
+    detail = parse_tweet(raw_tweet(1, article={"article_results": {"result": {"title": "文章", "content_state": state}}}))
+    reply = parse_tweet(raw_tweet(2, parent=1, text=f"回复 {short}", quoted_status_result={"result": raw_tweet(8, text=f"引文 {short}")}))
+    client = XClient(COOKIE, None, None)
+    monkeypatch.setattr(client, "detail", lambda _id: [detail, reply])
+    calls = []
+
+    def open_url(request, timeout):
+        calls.append((request.get_method(), request.full_url))
+        return Response(b"", url=target)
+
+    def fail_fetch(*args):
+        pytest.fail("不应抓取 X 长文提及的外链正文")
+
+    monkeypatch.setattr(sync, "fetch_external_article", fail_fetch)
+    sync.enrich_items([bookmark], client, open_url, fetch_articles=True)
+    from xmarks_notes import build_note
+    note = build_note(bookmark, NOW, {})
+    assert calls == [("HEAD", short)]
+    assert f"[参考]({target})" in note and f"回复 {target}" in note and f"> 引文 {target}" in note
+    assert f"附录 {target}\n\n```\n{short}\n```" in note
+    assert "外链正文" not in note and note.count(short) == 1
+
+
+def test_draft_handles_crossing_styles_adjacent_ranges_and_unsafe_links():
+    from xmarks_notes import build_note
+
+    state = {"blocks": [
+        {"text": "abcdef", "inlineStyleRanges": [
+            {"offset": 0, "length": 4, "style": "BOLD"}, {"offset": 2, "length": 4, "style": "ITALIC"}]},
+        {"text": "OneTwo", "inlineStyleRanges": [
+            {"offset": 0, "length": 3, "style": "BOLD"}, {"offset": 3, "length": 3, "style": "Bold"}]},
+        {"text": "不打开", "entityRanges": [{"offset": 0, "length": 3, "key": 0}]},
+        {"type": "code-block", "text": "```"},
+    ], "entityMap": {"0": {"type": "LINK", "data": {"url": "javascript:alert(1)"}}}}
+    note = build_note(tweet(1, articleContent=state), NOW, ["legacy.jpg", "legacy.jpg"])
+    assert "<strong>ab<em>cd</em></strong><em>ef</em>" in note
+    assert "\n\n**OneTwo**\n\n不打开\n\n````\n```\n````" in note
+    assert "javascript:" not in note and note.count("![[legacy.jpg]]") == 1
+
+
+@pytest.mark.parametrize("download", [True, False])
+def test_article_keeps_original_placement_if_attachment_is_unavailable(tmp_path, download):
+    url = image("figure")["media_url_https"]
+    state = {"blocks": [{"text": "上段"}, {"type": "atomic", "entityRanges": [{"key": 0}]}, {"text": "下段"}],
+             "entityMap": {"0": {"type": "MEDIA", "data": {"mediaItems": [{"mediaId": "1"}], "caption": "说明"}}}}
+    item = tweet(1, articleContent=state, articleMediaById={"1": {"url": url}})
+
+    def unavailable(request, timeout):
+        raise URLError("unavailable")
+
+    (path,), failed = sync.write_notes([item], tmp_path / "notes", tmp_path, NOW, unavailable if download else None)
+    assert failed == 0 and not (tmp_path / "100-Attachments").exists()
+    assert f"上段\n\n![]({url})\n*说明*\n\n下段" in path.read_text()
 
 
 def test_apfs_note_and_attachment_names_preserve_original_tweet_title(tmp_path):
