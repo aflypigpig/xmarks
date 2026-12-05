@@ -966,7 +966,7 @@ def test_launchd_template_matches_schedule_and_paths():
         config = plistlib.load(stream)
     project = "/path/to/xMarks"
     assert config["Label"] == "com.xmarks.sync"
-    assert config["StartCalendarInterval"] == {"Hour": 13, "Minute": 45}
+    assert config["StartCalendarInterval"] == {"Hour": 9, "Minute": 0}
     assert config["ProgramArguments"] == [f"{project}/scripts/run-sync.sh"]
     assert config["StandardOutPath"] == f"{project}/logs/launchd.out.log"
     assert config["StandardErrorPath"] == f"{project}/logs/launchd.err.log"

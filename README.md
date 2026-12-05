@@ -1,5 +1,7 @@
 # xMarks
 
+**简体中文** | [English](README.en.md) | [日本語](README.ja.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [العربية](README.ar.md) | [हिन्दी](README.hi.md)
+
 ## 项目简介
 
 xMarks 基于 [birdseed](https://github.com/kirozeng/birdseed) 改造，将自己的 X（Twitter）收藏增量同步为 Obsidian 本地 Markdown 笔记，图片也保存在本地。不需要 AI API Key。
@@ -66,7 +68,7 @@ test -f data/config.json || cp config.example.json data/config.json
 | `--no-delay` | 关闭请求间等待与重试延迟，仅供测试。 |
 | `--help` / `-h` | 查看完整帮助。 |
 
-## macOS 每日 13:45 同步
+## macOS 定时同步（launchd）
 
 完成登录并确认手动同步成功后，将 [定时模板](launchd/com.xmarks.sync.plist.example) 复制到用户的 `LaunchAgents` 目录：
 
@@ -75,14 +77,14 @@ mkdir -p logs "$HOME/Library/LaunchAgents"
 cp launchd/com.xmarks.sync.plist.example "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
 ```
 
-编辑复制后的文件，将脚本和两处日志路径中的 `/path/to/xMarks` 替换为 `pwd` 显示的项目绝对路径，再检查并启用：
+编辑复制后的文件，将脚本和两处日志路径中的 `/path/to/xMarks` 替换为 `pwd` 显示的项目绝对路径。模板以每天 `09:00`（Mac 本地时间）为示例。可修改 `StartCalendarInterval` 中的 `Hour` 和 `Minute`，选择每天的任意时间。保存后检查并启用：
 
 ```sh
 plutil -lint "$HOME/Library/LaunchAgents/com.xmarks.sync.plist" &&
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.xmarks.sync.plist"
 ```
 
-每天 13:45 按 Mac 本地时间运行。定时任务通常不继承终端的代理设置，需要代理时，请在 `data/config.json` 中设置 `proxy`。同步日志见 `logs/sync.log`，脚本未能启动时查看 `logs/launchd.err.log`。
+定时任务通常不继承终端的代理设置，需要代理时，请在 `data/config.json` 中设置 `proxy`。同步日志见 `logs/sync.log`，脚本未能启动时查看 `logs/launchd.err.log`。
 
 卸载定时任务不会删除笔记和附件：
 

@@ -11,9 +11,9 @@
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>13</integer>
+        <integer>9</integer>
         <key>Minute</key>
-        <integer>45</integer>
+        <integer>0</integer>
     </dict>
     <key>StandardOutPath</key>
     <string>/path/to/xMarks/logs/launchd.out.log</string>
