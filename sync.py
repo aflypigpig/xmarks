@@ -219,29 +219,37 @@ def fetch_external_article(url, open_url):
 def enrich_items(items, client, open_url, fetch_articles):
     cache = {}
     for item in items:
-        details = needs_detail(item)
+        _enrich_item(item, client, open_url, fetch_articles, cache)
+
+
+def _enrich_item(item, client, open_url, fetch_articles, cache):
+    details = needs_detail(item)
+    item["fullText"] = resolve_short_links(item["fullText"], open_url, cache)
+    if details or needs_detail(item):
+        try:
+            detail = client.detail(item["tweetId"])
+        except AuthError:
+            raise
+        except SyncError as error:
+            log.warning("%s，已保留原推 %s", error, item["tweetId"])
+        else:
+            merge_detail(item, detail)
         item["fullText"] = resolve_short_links(item["fullText"], open_url, cache)
-        if details or needs_detail(item):
-            try:
-                merge_detail(item, client.detail(item["tweetId"]))
-            except DetailUnavailable as error:
-                log.warning("%s，已保留原推 %s", error, item["tweetId"])
-            item["fullText"] = resolve_short_links(item["fullText"], open_url, cache)
-        if not fetch_articles:
+    if not fetch_articles:
+        return
+    for index, url in enumerate(external_urls(item["fullText"])):
+        if index == 3:
+            break
+        try:
+            article = fetch_external_article(url, open_url)
+        except Exception as error:
+            log.debug("外链正文提取失败：%s", error)
             continue
-        for index, url in enumerate(external_urls(item["fullText"])):
-            if index == 3:
-                break
-            try:
-                article = fetch_external_article(url, open_url)
-            except Exception as error:
-                log.debug("外链正文提取失败：%s", error)
-                continue
-            if article:
-                item["articleText"] = article
-                if not item.get("articleSourceUrl"):
-                    item["articleSourceUrl"] = url
-                break
+        if article:
+            item["articleText"] = article
+            if not item.get("articleSourceUrl"):
+                item["articleSourceUrl"] = url
+            break
 
 
 def notify_failure(reason):
@@ -305,18 +313,31 @@ def run_sync(args):
     state = load_state()
     known_ids = set(state["seen"]) | scan_note_ids(output_dir)
     open_url = build_network(config.get("proxy") or "")
-    client = XClient(cookie, open_url, lambda: None if args.no_delay else sleep(random.uniform(0.4, 1.1)))
+    client = XClient(
+        cookie, open_url, lambda: None if args.no_delay else sleep(random.uniform(0.4, 1.1)),
+        retry_sleep=(lambda _: None) if args.no_delay else sleep,
+    )
     selected = select_bookmarks(client, args, known_ids, cutoff)
-    enrich_items(selected.items, client, open_url, args.fetch_articles)
-    written, failed = write_notes(selected.items, output_dir, vault_dir, synced_at, open_url if args.download_media else None)
+    media_opener = open_url if args.download_media else None
+    cache = {}
+    synced_at_iso = synced_at.isoformat()
+    state["version"] = 1
+    wrote = failed = 0
     for item in selected.items:
-        if "notePath" in item:
-            state["seen"][item["tweetId"]] = {"url": item["url"], "syncedAt": synced_at.isoformat(), "notePath": item["notePath"]}
-    state.update(version=1, lastRun=synced_at.isoformat())
+        _enrich_item(item, client, open_url, args.fetch_articles, cache)
+        written, item_failed = write_notes([item], output_dir, vault_dir, synced_at, media_opener)
+        failed += item_failed
+        if written:
+            wrote += 1
+            state["seen"][item["tweetId"]] = {
+                "url": item["url"], "syncedAt": synced_at_iso, "notePath": str(written[0]),
+            }
+            atomic_json(STATE_PATH, state)
+    state["lastRun"] = synced_at_iso
     atomic_json(STATE_PATH, state)
     failure_summary = f" failed={failed}" if failed else ""
     print(f"xMarks: fetched={selected.fetched} in_window={selected.in_window} "
-          f"skipped_old={selected.skipped_old} skipped_seen={selected.skipped_seen} wrote={len(written)}{failure_summary}")
+          f"skipped_old={selected.skipped_old} skipped_seen={selected.skipped_seen} wrote={wrote}{failure_summary}")
     if args.generate_moc:
         generate_moc(output_dir)
     if failed:

@@ -16,6 +16,7 @@ from urllib.request import Request
 import pytest
 
 import sync
+from xmarks_api import AuthError, DetailUnavailable, SyncError, XClient
 
 
 NOW = datetime(2026, 12, 5, 13, 45, tzinfo=timezone(timedelta(hours=8)))
@@ -411,18 +412,63 @@ def test_macos_notification_is_called_safely(monkeypatch):
     assert len(calls) == 1
 
 
-def test_unavailable_detail_preserves_bookmark(isolated, monkeypatch):
+@pytest.mark.parametrize("status, expected_attempts", [(404, 1), (503, 3)])
+def test_failed_detail_preserves_bookmark_and_continues(isolated, monkeypatch, caplog, status, expected_attempts):
     result = raw_tweet(80, text="分享文章 https://x.com/i/article/80")
+    attempts = []
 
     def open_url(request, timeout):
         if "/TweetDetail?" in request.full_url:
-            raise HTTPError(request.full_url, 404, "unavailable", {}, None)
-        return Response(bookmark_page([result]))
+            attempts.append(request.full_url)
+            raise HTTPError(request.full_url, status, "unavailable", {}, None)
+        return Response(bookmark_page([result, raw_tweet(81)]))
 
     monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay", "--no-notify"]) == 0
+    assert len(attempts) == expected_attempts
+    assert any(record.levelname == "WARNING" and "已保留原推 80" in record.message for record in caplog.records)
+    state = json.loads(sync.STATE_PATH.read_text())
+    assert set(state["seen"]) == {"80", "81"}
+    assert "分享文章 https://x.com/i/article/80" in Path(state["seen"]["80"]["notePath"]).read_text()
+    assert "Text 81" in Path(state["seen"]["81"]["notePath"]).read_text()
+
+
+def test_sync_checkpoints_note_and_attachment_before_next_detail(isolated, monkeypatch):
+    items = [raw_tweet(1, media=[image("first-photo")]), raw_tweet(2, text="文章 https://x.com/i/article/2"), raw_tweet(3)]
+    image_bytes = b"\xff\xd8\xffimage"
+    checkpoints = []
+
+    def open_url(request, timeout):
+        if "/Bookmarks?" in request.full_url:
+            return Response(bookmark_page(items))
+        if "/TweetDetail?" in request.full_url:
+            checkpoints.append(sync.STATE_PATH.read_text() if sync.STATE_PATH.exists() else None)
+            raise HTTPError(request.full_url, 401, "unauthorized", {}, None)
+        return Response(image_bytes, "image/jpeg", request.full_url)
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+    assert sync.main(["--cookie", COOKIE, "--no-delay", "--no-notify"]) == 2
+    assert len(checkpoints) == 1 and checkpoints[0] is not None
+    assert sync.STATE_PATH.read_text() == checkpoints[0]
+    state = json.loads(checkpoints[0])
+    assert set(state["seen"]) == {"1"}
+    note = Path(state["seen"]["1"]["notePath"])
+    assert list(isolated.glob("*.md")) == [note]
+    attachment, = (isolated.parents[1] / "100-Attachments/images/2026-12").iterdir()
+    assert attachment.read_bytes() == image_bytes
+    assert f"![[{attachment.name}]]" in note.read_text()
+
+
+def test_sync_saves_last_run_when_all_bookmarks_already_have_notes(isolated, monkeypatch):
+    isolated.mkdir(parents=True)
+    note = isolated / "existing.md"
+    existing_text = '---\ntweet_id: "1"\n---\n原笔记\n'
+    note.write_text(existing_text)
+    monkeypatch.setattr(sync, "build_network", lambda proxy: lambda request, timeout: Response(bookmark_page([raw_tweet(1)])))
+
     assert sync.main(["--cookie", COOKIE, "--no-delay"]) == 0
-    note, = isolated.glob("*.md")
-    assert "分享文章 https://x.com/i/article/80" in note.read_text()
+    assert json.loads(sync.STATE_PATH.read_text()) == {"version": 1, "lastRun": NOW.isoformat(), "seen": {}}
+    assert list(isolated.iterdir()) == [note] and note.read_text() == existing_text
 
 
 def test_cookie_selection_prefers_x_and_invalid_login_preserves_previous(isolated, monkeypatch):
@@ -529,8 +575,6 @@ def test_default_pagination_has_no_200_bookmark_limit(isolated, monkeypatch, cap
 
 
 def test_queries_use_current_request_shape_without_forwarding_cookies():
-    from xmarks_api import XClient
-
     requests = []
 
     def open_url(request, timeout):
@@ -549,6 +593,55 @@ def test_queries_use_current_request_shape_without_forwarding_cookies():
     details = parse_qs(urlsplit(detail.full_url).query)
     assert json.loads(details["features"][0])["articles_preview_enabled"]
     assert json.loads(details["fieldToggles"][0])["withArticlePlainText"]
+
+
+@pytest.mark.parametrize("failure", [URLError, OSError, 503, 429])
+def test_fetch_retries_temporary_errors(failure):
+    attempts, waits = [], []
+
+    def open_url(request, timeout):
+        attempts.append(request.full_url)
+        if len(attempts) <= 2:
+            if isinstance(failure, int):
+                raise HTTPError(request.full_url, failure, "temporary failure", {}, None)
+            raise failure("temporary failure")
+        return Response({"data": {"ok": True}})
+
+    client = XClient(COOKIE, open_url, lambda: None, retry_sleep=waits.append)
+    assert client._fetch("TweetDetail", "fixture") == {"data": {"ok": True}}
+    assert waits == [1.5, 3.5]
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+
+
+@pytest.mark.parametrize("operation, status, expected", [
+    ("TweetDetail", 401, AuthError),
+    ("TweetDetail", 403, AuthError),
+    ("TweetDetail", 404, DetailUnavailable),
+    ("Bookmarks", 404, SyncError),
+    ("TweetDetail", 400, SyncError),
+])
+def test_fetch_does_not_retry_permanent_http_errors(operation, status, expected):
+    attempts = []
+
+    def open_url(request, timeout):
+        attempts.append(request.full_url)
+        raise HTTPError(request.full_url, status, "permanent failure", {}, None)
+
+    def no_wait(seconds):
+        pytest.fail(f"unexpected retry delay: {seconds}")
+
+    client = XClient(COOKIE, open_url, lambda: None, retry_sleep=no_wait)
+    with pytest.raises(expected) as raised:
+        client._fetch(operation, "fixture")
+    assert type(raised.value) is expected and len(attempts) == 1
+
+
+def test_note_directory_failure_counts_each_failed_write(tmp_path):
+    output = tmp_path / "clips"
+    output.write_text("existing file")
+
+    assert sync.write_notes([tweet(1), tweet(2)], output, tmp_path, NOW, None) == ([], 2)
+    assert output.read_text() == "existing file"
 
 
 def test_note_write_failure_leaves_no_partial_note(tmp_path, monkeypatch):

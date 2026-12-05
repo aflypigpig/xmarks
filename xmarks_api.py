@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from urllib.error import HTTPError, URLError
+from time import sleep
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies_environment
 
@@ -117,10 +118,11 @@ def build_network(proxy):
 
 
 class XClient:
-    def __init__(self, cookie, open_url, pause):
+    def __init__(self, cookie, open_url, pause, retry_sleep=sleep):
         self.cookie = cookie
         self.open_url = open_url
         self.pause = pause
+        self.retry_sleep = retry_sleep
         self.requested = False
 
     def _fetch(self, operation, query_id, **params):
@@ -136,17 +138,25 @@ class XClient:
         request.add_unredirected_header("Authorization", f"Bearer {BEARER_TOKEN}")
         request.add_unredirected_header("Cookie", self.cookie)
         request.add_unredirected_header("x-csrf-token", unquote(cookie_values(self.cookie)["ct0"]))
-        try:
-            with self.open_url(request, timeout=30) as response:
-                payload = json.load(response)
-        except HTTPError as error:
-            if error.code == 404 and operation == "TweetDetail":
-                raise DetailUnavailable("X TweetDetail 返回 HTTP 404；可能是原推不可用或 queryId 已变更") from error
-            if error.code in (401, 403):
-                raise AuthError(f"X 拒绝登录凭据（{operation} HTTP {error.code}）；请运行 scripts/login.sh") from error
-            raise SyncError(f"X {operation} 请求失败（HTTP {error.code}）；若持续失败，请检查 queryId 和网络") from error
-        except (URLError, OSError, ValueError) as error:
-            raise SyncError(f"X {operation} 请求失败；请检查网络或代理") from error
+        for retry_delay in (1.5, 3.5, None):
+            try:
+                with self.open_url(request, timeout=30) as response:
+                    payload = json.load(response)
+                break
+            except HTTPError as error:
+                if error.code == 404 and operation == "TweetDetail":
+                    raise DetailUnavailable("X TweetDetail 返回 HTTP 404；可能是原推不可用或 queryId 已变更") from error
+                if error.code in (401, 403):
+                    raise AuthError(f"X 拒绝登录凭据（{operation} HTTP {error.code}）；请运行 scripts/login.sh") from error
+                if retry_delay is None or not (error.code == 429 or 500 <= error.code < 600):
+                    raise SyncError(f"X {operation} 请求失败（HTTP {error.code}）；若持续失败，请检查 queryId 和网络") from error
+                error.close()
+            except OSError as error:
+                if retry_delay is None:
+                    raise SyncError(f"X {operation} 请求失败；请检查网络或代理") from error
+            except ValueError as error:
+                raise SyncError(f"X {operation} 请求失败；请检查网络或代理") from error
+            self.retry_sleep(retry_delay)
         if not isinstance(payload, dict):
             raise SyncError(f"X {operation} 返回了无法识别的响应")
         errors = payload.get("errors") or []

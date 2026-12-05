@@ -244,12 +244,11 @@ def build_note(item, synced_at, images):
 def write_notes(items, output_dir, vault_dir, synced_at, open_url):
     written = []
     failed = 0
-    if items:
-        output_dir.mkdir(parents=True, exist_ok=True)
     synced_at = synced_at.astimezone(SHANGHAI)
     for item in items:
         created_paths = []
         try:
+            output_dir.mkdir(parents=True, exist_ok=True)
             path = _note_path(output_dir, item)
             if path is None:
                 continue
