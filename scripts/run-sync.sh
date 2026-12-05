@@ -11,7 +11,7 @@ if [[ -f "$log_file" ]] && (( $(wc -c < "$log_file") > 2097152 )); then
 fi
 
 timestamp() {
-    TZ=Asia/Shanghai date '+%Y-%m-%dT%H:%M:%S%z'
+    date '+%Y-%m-%dT%H:%M:%S%z'
 }
 
 status=0

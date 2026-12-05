@@ -6,7 +6,8 @@ import plistlib
 import shutil
 import stat
 import subprocess
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import datetime
 from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -19,7 +20,7 @@ import sync
 from xmarks_api import AuthError, DetailUnavailable, SyncError, XClient
 
 
-NOW = datetime(2026, 12, 5, 13, 45, tzinfo=timezone(timedelta(hours=8)))
+NOW = datetime(2026, 12, 5, 10, 25, 36).astimezone()
 COOKIE = "ct0=fixture; auth_token=fixture"
 
 
@@ -27,14 +28,33 @@ def tweet(tweet_id, **fields):
     return {
         "tweetId": str(tweet_id), "fullText": "你好，世界！ Good notes",
         "authorName": "某位 作者", "authorHandle": "writer",
-        "postedAt": "2026-12-04T20:00:00Z", "metrics": {}, "media": [],
+        "postedAt": "2026-12-05T04:00:00", "metrics": {}, "media": [],
         "url": f"https://x.com/writer/status/{tweet_id}", **fields,
     }
 
 
-def test_local_date_and_readable_title():
-    assert sync.parse_twitter_date("Fri Dec 04 20:00:00 +0000 2026") == "2026-12-05"
-    assert sync.parse_twitter_date("2026-12-04T20:00:00Z") == "2026-12-05"
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires a process-local time zone")
+@pytest.mark.parametrize("zone, winter_date, summer_offset", [
+    ("UTC0", "2026-12-05", "+0000"),
+    ("EST5EDT,M3.2.0,M11.1.0", "2026-12-04", "-0400"),
+])
+def test_local_dates_use_system_timezone_and_season(monkeypatch, zone, winter_date, summer_offset):
+    from xmarks_api import parse_timestamp
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("TZ", zone)
+            time.tzset()
+            assert sync.parse_twitter_date("Sat Dec 05 02:00:00 +0000 2026") == winter_date
+            assert sync.parse_twitter_date("2026-12-05T02:00:00Z") == winter_date
+            assert parse_timestamp("2026-07-01T12:00:00").strftime("%H%M %z") == f"1200 {summer_offset}"
+            assert parse_timestamp("2026-07-01T12:00:00Z").strftime("%z") == summer_offset
+            assert sync.local_now().strftime("%z") == datetime.now().astimezone().strftime("%z")
+    finally:
+        time.tzset()
+
+
+def test_readable_title():
     assert sync.clean_title("https://t.co/abc\n回复 @writer: 中文，标题！ hello  world") == "中文，标题！ hello world"
     assert sync.clean_title("好！") == "好！"
     assert sync.sanitize_filename(" -a#^[]|*\\<>:?/\n\x00\u200b-  好，- ") == "a-好，"
@@ -100,7 +120,7 @@ def raw_tweet(tweet_id, *, parent=None, author="writer", text=None, media=(), **
         "rest_id": str(tweet_id),
         "core": {"user_results": {"result": {"core": {"screen_name": author, "name": f"{author} 名"}}}},
         "legacy": {
-            "created_at": f"Fri Dec 04 20:{int(tweet_id) % 60:02}:00 +0000 2026",
+            "created_at": f"2026-12-05T04:{int(tweet_id) % 60:02}:00",
             "full_text": text or f"Text {tweet_id}", "conversation_id_str": "1",
             "in_reply_to_status_id_str": str(parent) if parent is not None else None,
             "in_reply_to_screen_name": author if parent is not None else None,
@@ -119,6 +139,114 @@ def timeline_entry(result):
 
 def image(name, **fields):
     return {"media_url_https": f"https://pbs.twimg.com/media/{name}.jpg?name=small", **fields}
+
+
+def obsidian_config(vault, settings, *, plugin=False):
+    folder = vault / ".obsidian"
+    path = (folder / "plugins/obsidian-custom-attachment-location/data.json") if plugin else folder / "app.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    return path
+
+
+def open_sample_image(request, timeout):
+    return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
+
+
+@pytest.mark.parametrize("rule, expected", [("./", "Clippings"), ("./assets", "Clippings/assets"),
+                                            ("Attachments", "Attachments"), ("/", ".")])
+def test_native_obsidian_attachment_rule(tmp_path, rule, expected):
+    obsidian_config(tmp_path, {"attachmentFolderPath": rule})
+    item = tweet(1, media=[{"url": image("photo")["media_url_https"]}])
+
+    (note,), failed = sync.write_notes([item], tmp_path / "Clippings", tmp_path, NOW, open_sample_image)
+
+    assert failed == 0
+    attachment, = tmp_path.rglob("*.jpg")
+    assert attachment.parent == tmp_path / expected
+    assert attachment.name == f"{note.stem}-20261205-1025.jpg"
+    assert f"![[{attachment.name}]]" in note.read_text()
+
+
+@pytest.mark.parametrize("follow_native", [False, True])
+def test_obsidian_plugin_folder_and_filename_rules(tmp_path, follow_native):
+    obsidian_config(tmp_path, {"attachmentFolderPath": "./assets"})
+    obsidian_config(tmp_path, {
+        "shouldFollowObsidianAttachmentLocation": follow_native,
+        "attachmentFolderPath": "Attachments/images/{{date:{momentJsFormat:'YYYY-MM'}}}",
+        "generatedAttachmentFileName": "{{noteFileName}}-{{date:{momentJsFormat:'YYYYMMDD-HHmm'}}}",
+        "duplicateNameSeparator": " ",
+    }, plugin=True)
+    item = tweet(1, media=[{"url": image(name)["media_url_https"]} for name in ("first", "second")])
+
+    (note,), failed = sync.write_notes([item], tmp_path / "Clippings", tmp_path, NOW, open_sample_image)
+
+    assert failed == 0
+    expected = note.parent / "assets" if follow_native else tmp_path / "Attachments/images/2026-12"
+    names = [f"{note.stem}-20261205-1025{suffix}.jpg" for suffix in ("", " 1")]
+    assert set(tmp_path.rglob("*.jpg")) == {expected / name for name in names}
+    assert all(f"![[{name}]]" in note.read_text() for name in names)
+
+
+def test_obsidian_plugin_legacy_tokens_and_special_characters(tmp_path):
+    obsidian_config(tmp_path, {
+        "attachmentFolderPath": "./${notename}/${date:YY-MM-DD}",
+        "generatedAttachmentFileName": "${noteFileName}@{{date:HHmmss}}@?\u200b\U0001faea",
+        "duplicateNameSeparator": "_",
+        "specialCharacters": "@?_",
+        "specialCharactersReplacement": "+",
+    }, plugin=True)
+    item = tweet(1, fullText="title@example", media=[{"url": image(name)["media_url_https"]} for name in ("a", "b")])
+
+    (note,), failed = sync.write_notes([item], tmp_path / "Clippings", tmp_path, NOW, open_sample_image)
+
+    assert failed == 0
+    expected = note.parent / note.stem.replace("@", "+") / "26-12-05"
+    basename = f"{note.stem.replace('@', '+')}+102536+"
+    assert set(tmp_path.rglob("*.jpg")) == {expected / f"{basename}.jpg", expected / f"{basename}_1.jpg"}
+
+
+@pytest.mark.parametrize("plugin", [False, True])
+@pytest.mark.parametrize("rule", ["../outside", "./../../outside", "linked-outside"])
+def test_obsidian_attachment_path_cannot_escape_vault(tmp_path, plugin, rule):
+    vault = tmp_path / "vault"
+    obsidian_config(vault, {"attachmentFolderPath": rule}, plugin=plugin)
+    (vault / "linked-outside").symlink_to(tmp_path / "outside", target_is_directory=True)
+    item = tweet(1, media=[{"url": image("photo")["media_url_https"]}])
+
+    (note,), failed = sync.write_notes([item], vault / "Clippings", vault, NOW, open_sample_image)
+
+    assert failed == 0
+    attachment, = vault.rglob("*.jpg")
+    assert attachment.parent == note.parent
+    assert not (tmp_path / "outside").exists()
+
+
+def test_invalid_obsidian_plugin_json_uses_native_rule(tmp_path):
+    obsidian_config(tmp_path, {"attachmentFolderPath": "Attachments"})
+    obsidian_config(tmp_path, {}, plugin=True).write_text("{", encoding="utf-8")
+    item = tweet(1, media=[{"url": image("photo")["media_url_https"]}])
+
+    (note,), failed = sync.write_notes([item], tmp_path / "Clippings", tmp_path, NOW, open_sample_image)
+
+    assert failed == 0
+    assert (tmp_path / "Attachments" / f"{note.stem}-20261205-1025.jpg").is_file()
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_explicit_attachment_path_supports_date_and_note_templates(tmp_path, absolute):
+    vault = tmp_path / "vault"
+    output = vault / "Clippings"
+    template = "media/{YYYY}/{MM}/{DD}/{YYYY-MM}/{{date:YY-MM}}/{note}/{{noteFileName}}"
+    if absolute:
+        template = str(tmp_path / template)
+    item = tweet(1, media=[{"url": image("photo")["media_url_https"]}])
+
+    (note,), failed = sync.write_notes([item], output, vault, NOW, open_sample_image, attachment_dir=template)
+
+    assert failed == 0
+    expected = (tmp_path if absolute else vault) / "media/2026/12/05/2026-12/26-12" / note.stem / note.stem
+    assert (expected / f"{note.stem}-20261205-1025.jpg").is_file()
 
 
 def test_detail_combines_connected_self_replies_and_all_media():
@@ -270,7 +398,7 @@ def test_article_renders_draft_blocks_and_downloads_in_reading_order(tmp_path):
     assert failed == 0
     assert requests == ["cover", "inline", "example", "unused", "main"]
     note = path.read_text()
-    names = [f"{path.stem}-20261205-1345{suffix}.jpg" for suffix in ("", " 1", " 2", " 3", " 4")]
+    names = [f"{path.stem}-20261205-1025{suffix}.jpg" for suffix in ("", " 1", " 2", " 3", " 4")]
     cover, illustration, preview, unused, main = [f"![[{name}]]" for name in names]
     assert f"## 文章标题\n\n{cover}\n\n# 一级\n\n## 二级\n\n### 三级" in note
     assert f"😀 中文 **Bold**  *Italic* ~~strike~~ `code` [链接]({target})" in note
@@ -303,7 +431,7 @@ def test_thread_and_quoted_article_keep_their_own_images(tmp_path):
     (path,), failed = sync.write_notes([first], tmp_path / "notes", tmp_path, NOW, open_image)
     assert failed == 0
     assert requests == ["first", "second", "quote-cover", "quote"]
-    base = f"{path.stem}-20261205-1345"
+    base = f"{path.stem}-20261205-1025"
     note = path.read_text()
     assert f"第一条\n\n![[{base}.jpg]]\n\n---\n\n第二条\n\n![[{base} 1.jpg]]" in note
     assert f"> ## 引用长文\n>\n> ![[{base} 2.jpg]]\n>\n> 引用正文\n>\n> ![[{base} 3.jpg]]" in note
@@ -329,7 +457,7 @@ def test_note_tweet_inline_media_and_styles_survive_short_link_expansion(tmp_pat
     (path,), failed = sync.write_notes([item], tmp_path / "notes", tmp_path, NOW, open_image)
     assert failed == 0
     assert requests == ["inline", "other"]
-    base = f"{path.stem}-20261205-1345"
+    base = f"{path.stem}-20261205-1025"
     assert f"😀 https://example.org/reference **粗体**\n\n![[{base}.jpg]]\n\n第二段*斜体*\n\n![[{base} 1.jpg]]" in path.read_text()
 
 
@@ -394,13 +522,13 @@ def test_article_keeps_original_placement_if_attachment_is_unavailable(tmp_path,
         raise URLError("unavailable")
 
     (path,), failed = sync.write_notes([item], tmp_path / "notes", tmp_path, NOW, unavailable if download else None)
-    assert failed == 0 and not (tmp_path / "100-Attachments").exists()
+    assert failed == 0 and list(tmp_path.rglob("*.jpg")) == []
     assert f"上段\n\n![]({url})\n*说明*\n\n下段" in path.read_text()
 
 
 def test_apfs_note_and_attachment_names_preserve_original_tweet_title(tmp_path):
     title = "\U0001faea\U0001faea人才啊！！！@Stellakjbk"
-    item = tweet(1, authorName="Lonely", postedAt="2026-11-30T00:00:00Z", fullText=f" {title} \n\n原文！",
+    item = tweet(1, authorName="Lonely", postedAt="2026-11-30T00:00:00", fullText=f" {title} \n\n原文！",
                  media=[{"url": image("photo")["media_url_https"]}])
     output = tmp_path / "clips"
 
@@ -409,8 +537,8 @@ def test_apfs_note_and_attachment_names_preserve_original_tweet_title(tmp_path):
 
     sync.write_notes([item], output, tmp_path, NOW, open_image)
     note = output / "2026-11-30-Lonely-人才啊！！！@Stellakjbk.md"
-    attachment = "2026-11-30-Lonely-人才啊！！！@Stellakjbk-20261205-1345.jpg"
-    assert (tmp_path / "100-Attachments/images/2026-12" / attachment).read_bytes() == b"\xff\xd8\xffimage"
+    attachment = "2026-11-30-Lonely-人才啊！！！@Stellakjbk-20261205-1025.jpg"
+    assert (output / attachment).read_bytes() == b"\xff\xd8\xffimage"
     assert sync.read_frontmatter(note)["title"] == title
     assert f"{title} \n\n原文！" in note.read_text()
     assert f"![[{attachment}]]" in note.read_text()
@@ -439,9 +567,9 @@ def test_images_try_orig_fallback_and_never_save_video(tmp_path):
                 for bitrate, url in [(60, "https://video.twimg.com/low.mp4"), (120, mp4)]]
     item = parse_tweet(raw_tweet(1, media=[image("video", type="video", video_info={"variants": variants}), image("photo"),
                                           {"media_url_https": mp4}, image("wrong-content")]))
-    attachment_dir = tmp_path / "100-Attachments" / "images" / "2026-12"
+    attachment_dir = tmp_path / "Attachments" / "images" / "2026-12"
     attachment_dir.mkdir(parents=True)
-    original = attachment_dir / "2026-12-05-writer 名-Text 1-20261205-1345.jpg"
+    original = attachment_dir / "2026-12-05-writer 名-Text 1-20261205-1025.jpg"
     original.write_bytes(b"untouched")
     requests = []
 
@@ -454,8 +582,8 @@ def test_images_try_orig_fallback_and_never_save_video(tmp_path):
             return Response(b"\x00\x00\x00\x18ftypmp42", "image/jpeg", request.full_url)
         return Response(b"\xff\xd8\xffimage", "image/jpeg", request.full_url)
 
-    output = tmp_path / "00-raw" / "Clippings"
-    (path,), failed = sync.write_notes([item], output, tmp_path, NOW, open_url)
+    output = tmp_path / "Clippings"
+    (path,), failed = sync.write_notes([item], output, tmp_path, NOW, open_url, "Attachments/images/{YYYY-MM}")
     assert failed == 0
     text = path.read_text()
     assert original.read_bytes() == b"untouched"
@@ -488,7 +616,36 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "notify_failure", lambda reason: pytest.fail(f"unexpected notification: {reason}"))
     monkeypatch.delenv("XMARKS_COOKIE", raising=False)
     monkeypatch.delenv("BIRDSEED_COOKIE", raising=False)
-    return vault / "00-raw" / "Clippings"
+    return vault / "Clippings"
+
+
+@pytest.mark.parametrize("configured, cli, expected", [
+    (".", [], "Clippings"), ("./", [], "Clippings"), ("./media", [], "Clippings/media"),
+    ("media/{YYYY-MM}", [], "media/2026-12"),
+    ("media/{YYYY-MM}", ["--attachment-dir", "./override"], "Clippings/override"),
+    ("media/{YYYY-MM}", ["--attachment-dir", ""], "plugin-media"),
+])
+def test_sync_explicit_attachment_config_and_cli_override(isolated, monkeypatch, configured, cli, expected):
+    config = json.loads(sync.CONFIG_PATH.read_text())
+    config["attachment_dir"] = configured
+    sync.CONFIG_PATH.write_text(json.dumps(config))
+    vault = isolated.parent
+    obsidian_config(vault, {"attachmentFolderPath": "native-media"})
+    obsidian_config(vault, {"attachmentFolderPath": "plugin-media", "generatedAttachmentFileName": "{{noteFileName}}"}, plugin=True)
+
+    def open_url(request, timeout):
+        if "/Bookmarks?" in request.full_url:
+            return Response(bookmark_page([raw_tweet(1, media=[image("photo")])]))
+        return open_sample_image(request, timeout)
+
+    monkeypatch.setattr(sync, "build_network", lambda proxy: open_url)
+
+    assert sync.main(["--cookie", COOKIE, "--no-delay", *cli]) == 0
+    note, = isolated.glob("*.md")
+    attachment, = vault.rglob("*.jpg")
+    name = f"{note.stem}.jpg" if expected == "plugin-media" else f"{note.stem}-20261205-1025.jpg"
+    assert attachment == vault / expected / name
+    assert f"![[{attachment.name}]]" in note.read_text()
 
 
 def test_bookmarks_reach_newer_items_after_old_and_stop_after_combined_known(isolated, monkeypatch, capsys):
@@ -498,7 +655,7 @@ def test_bookmarks_reach_newer_items_after_old_and_stop_after_combined_known(iso
     old = raw_tweet(1)
     old["legacy"]["created_at"] = "2026-01-01"
     on_cutoff = raw_tweet(2)
-    on_cutoff["legacy"]["created_at"] = "2026-06-07T16:00:00Z"
+    on_cutoff["legacy"]["created_at"] = "2026-06-08T00:00:00"
     pages = iter([
         bookmark_page([old, raw_tweet(10), on_cutoff], "page2"),
         bookmark_page([raw_tweet(value) for value in (10, 11, 12, 13, 14, 15)], "stop"),
@@ -658,7 +815,7 @@ def test_sync_checkpoints_note_and_attachment_before_next_detail(isolated, monke
     assert set(state["seen"]) == {"1"}
     note = Path(state["seen"]["1"]["notePath"])
     assert list(isolated.glob("*.md")) == [note]
-    attachment, = (isolated.parents[1] / "100-Attachments/images/2026-12").iterdir()
+    attachment, = isolated.glob("*.jpg")
     assert attachment.read_bytes() == image_bytes
     assert f"![[{attachment.name}]]" in note.read_text()
 
@@ -863,7 +1020,6 @@ def test_note_write_failure_leaves_no_partial_note(tmp_path, monkeypatch):
 
     assert sync.write_notes([item], output, tmp_path, NOW, open_image) == ([], 1)
     assert not list(output.iterdir())
-    assert not list((tmp_path / "100-Attachments/images/2026-12").iterdir())
 
 
 def test_temp_cleanup_failure_does_not_remove_published_notes_attachments(tmp_path, monkeypatch, caplog):
@@ -883,7 +1039,7 @@ def test_temp_cleanup_failure_does_not_remove_published_notes_attachments(tmp_pa
         (note,), failed = sync.write_notes([item], tmp_path / "clips", tmp_path, NOW, open_image)
 
     assert failed == 0
-    attachment, = (tmp_path / "100-Attachments/images/2026-12").iterdir()
+    attachment, = note.parent.glob("*.jpg")
     assert f"![[{attachment.name}]]" in note.read_text()
     assert any("无法清理临时笔记" in message for message in caplog.messages)
 
@@ -891,7 +1047,7 @@ def test_temp_cleanup_failure_does_not_remove_published_notes_attachments(tmp_pa
 def test_sync_saves_state_and_continues_after_attachment_write_failure(isolated, monkeypatch, capsys, caplog):
     items = [raw_tweet(tweet_id, media=[image(f"{tweet_id}-photo")]) for tweet_id in (1, 2, 3)]
     items[1]["legacy"]["extended_entities"]["media"].append(image("2-failing"))
-    state_path = isolated.parents[2] / "data" / "state.json"
+    state_path = isolated.parents[1] / "data" / "state.json"
     monkeypatch.setattr(sync, "STATE_PATH", state_path)
     notifications = []
     monkeypatch.setattr(sync, "notify_failure", notifications.append)
@@ -921,9 +1077,8 @@ def test_sync_saves_state_and_continues_after_attachment_write_failure(isolated,
     state = json.loads(state_path.read_text())
     assert set(state["seen"]) == {"1", "3"}
     assert {Path(entry["notePath"]) for entry in state["seen"].values()} == set(isolated.glob("*.md"))
-    attachments = isolated.parents[1] / "100-Attachments/images/2026-12"
-    assert sorted(path.name for path in attachments.iterdir()) == [
-        "2026-12-05-writer 名-Text 1-20261205-1345.jpg", "2026-12-05-writer 名-Text 3-20261205-1345.jpg",
+    assert sorted(path.name for path in isolated.glob("*.jpg")) == [
+        "2026-12-05-writer 名-Text 1-20261205-1025.jpg", "2026-12-05-writer 名-Text 3-20261205-1025.jpg",
     ]
 
     assert sync.main(["--cookie", COOKIE, "--no-delay", "--full-scan"]) == 0
@@ -950,11 +1105,12 @@ def test_scripts_use_project_python_rotate_logs_and_return_exit_code(tmp_path):
     executable.chmod(0o700)
     log = project / "logs" / "sync.log"
     log.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
-    environment = {**os.environ, "XMARKS_HOME": ""}
+    environment = {**os.environ, "XMARKS_HOME": "", "TZ": "UTC0"}
     result = subprocess.run([project / "scripts/run-sync.sh", "--no-notify"], capture_output=True, env=environment)
     assert result.returncode == 2 and result.stdout == b""
     assert log.with_suffix(".log.1").stat().st_size > 2 * 1024 * 1024
     assert f"{project.resolve()}:sync.py:--no-notify" in log.read_text()
+    assert "+0000] xMarks start" in log.read_text()
     assert "xMarks exit=2" in log.read_text()
     result = subprocess.run([project / "scripts/login.sh", "example"], capture_output=True, text=True, env=environment)
     assert result.returncode == 2 and result.stdout.strip() == f"{project.resolve()}:login.py:example"

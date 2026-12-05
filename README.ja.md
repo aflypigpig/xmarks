@@ -9,8 +9,8 @@ xMarks は [birdseed](https://github.com/kirozeng/birdseed) をもとにした�
 ## birdseed からの主な改善点
 
 - **リッチテキストと画像の配置を維持。** Obsidian Web Clipper と同じような読み心地になるよう、ノートのレイアウトを整えます。X 記事の Draft.js `article.content_state` を直接読み取り、UTF-16 の位置情報で絵文字前後の書式を正しく復元します。見出し（`#`、`##`、`###` など）、**太字**、斜体、取り消し線、インラインコード、番号付きリスト、箇条書き、引用、リンクに対応します。`plain_text` では失われる `MARKDOWN` のプロンプトやコードブロック、`TWEET` の埋め込み投稿も保持します。カバーは先頭に置き、本文中の画像とキャプション（`caption`）は元の位置に残します。スレッドでは画像を該当する投稿に添え、引用投稿の画像は引用ブロック内に収めます。
-- **ノートと一緒にバックアップできるローカル添付ファイル。** 画像と動画のサムネイルは、読む順番に沿って `100-Attachments/images/YYYY-MM/` に保存します。まず元画像（`:orig` に相当する `name=orig`）を取得し、失敗した場合は元のリンクを使用します。ファイル名は `{noteFileName}-{YYYYMMDD-HHmm}[ 連番].{ext}` の形式で、連番は必要な場合に付きます。ノートからは `![[filename]]` で参照します。動画はリンクとサムネイルのみを残し、MP4 はダウンロードしません。大容量の動画が Git のバックアップに含まれるのを防げます。
-- **投稿日で絞り込み、手動クリップとの重複も防止。** デフォルトでは上海時間で直近180日以内に公開された投稿を対象とし、件数の上限は設けません。通常の同期では、同期済みのブックマークが続いた時点で終了できます（`--stop-after-seen`）。同期履歴とノートフォルダー内の `tweet_id`、`source`、`tweet_url` を使って重複を判定するため、Obsidian Web Clipper で保存済みの投稿は再度書き込みません。
+- **添付ファイルの保存先を選べます。** 画像と動画のサムネイルを読む順番に保存します。Obsidian の添付設定に従うほか、Markdown ノートと同じフォルダーや任意のフォルダーにも保存できます。まず元画像（`:orig` に相当する `name=orig`）を取得し、失敗した場合は元のリンクを使用します。デフォルトのファイル名は `{noteFileName}-{YYYYMMDD-HHmm}[ 連番].{ext}` の形式で、連番は必要な場合に付きます。ノートからは `![[filename]]` で参照します。動画はリンクとサムネイルのみを残し、MP4 はダウンロードしません。大容量の動画が Git のバックアップに含まれるのを防げます。
+- **投稿日で絞り込み、手動クリップとの重複も防止。** デフォルトではシステムのローカル時刻で直近180日以内に公開された投稿を対象とし、件数の上限は設けません。通常の同期では、同期済みのブックマークが続いた時点で終了できます（`--stop-after-seen`）。同期履歴とノートフォルダー内の `tweet_id`、`source`、`tweet_url` を使って重複を判定するため、Obsidian Web Clipper で保存済みの投稿は再度書き込みません。
 - **一時的な通信エラーを再試行し、保存済みの進捗から再開。** `XClient` は一時的なネットワークエラーや SSL エラー、HTTP 429 や 5xx に対し、待ち時間を延ばしながら再試行します。同期対象を選んだ後は、投稿ごとに内容を補完してノート全体を書き込み、その都度 `state.json` を更新します。ある投稿の `TweetDetail` を取得できなければ元の本文を残して次へ進みますが、ログインが無効になった場合は停止します。X 記事の本文がそろっている場合は、外部リンク先の本文を取得しません。
 - **macOS に対応し、毎日の自動同期も可能。** APFS の `Errno 92` を引き起こす可能性がある補助文字や未割り当ての Unicode コードポイントはファイル名から除きます。ノートの `title` プロパティや本文には手を加えません。新規 Markdown ファイルの権限は `0644` です。専用の Chrome ウィンドウでのログイン、2 MiB を基準とするログのローテーション、`launchd` のテンプレート、失敗時の通知を備えています。
 - **AI に頼らず、ノートのプロパティを統一。** 冒頭の YAML（フロントマター）に、タイトル、元の URL、投稿者、投稿 ID、公開日時、同期日時、反応数を記録します。タグは `x`、`Twitter`、`bookmark` の3つです。要約・翻訳・タグの生成に AI は使いません。
@@ -27,7 +27,11 @@ python3 -m venv .venv
 test -f data/config.json || cp config.example.json data/config.json
 ```
 
-`data/config.json` を開き、`vault_dir` に Obsidian の保管庫のルートを指定します。未指定の場合は `~/Documents/Obsidian Vault` が使われます。`output_dir` のデフォルトは `00-raw/Clippings` です。相対パスは保管庫を基準とし、絶対パスも指定できます。`proxy` を空にすると `HTTP_PROXY` や `HTTPS_PROXY` などの環境変数が使われます。設定がなければ直接接続します。
+`data/config.json` を開き、`vault_dir` に Obsidian の保管庫のルートを指定します。未指定の場合は `~/Documents/Obsidian Vault` が使われます。`output_dir` のデフォルトは `Clippings` です。相対パスは保管庫を基準とし、絶対パスも指定できます。`proxy` を空にすると `HTTP_PROXY` や `HTTPS_PROXY` などの環境変数が使われます。設定がなければ直接接続します。
+
+`attachment_dir` が空の場合（デフォルト）、Custom Attachment Location プラグインの設定 `.obsidian/plugins/obsidian-custom-attachment-location/data.json` を優先します。プラグインに保存先がない場合や Obsidian の設定に従う場合は、`.obsidian/app.json` の `attachmentFolderPath` を使用します。添付設定がない場合や Obsidian の保管庫でない場合は、Markdown ノートと同じフォルダーに保存します。
+
+保存先は `attachment_dir` で指定でき、`--attachment-dir` で今回の同期だけ変更できます。`.` はノートと同じフォルダー、`./assets` はノートのフォルダー内の `assets`、`Attachments/{YYYY-MM}` は保管庫内で同期月ごとに分けたフォルダーです。絶対パスのほか、`{YYYY}`、`{MM}`、`{DD}`、`{YYYY-MM}`、`{note}`、`{{date:YYYY-MM}}`、`{{noteFileName}}` などのプレースホルダーも使えます。
 
 ```sh
 ./scripts/login.sh
@@ -52,7 +56,7 @@ test -f data/config.json || cp config.example.json data/config.json
 
 | オプション | 説明 |
 | --- | --- |
-| `--since-days N` | 上海時間で投稿日を絞り込みます。デフォルトは開始日を含む直近180日間です。`0` で日付による絞り込みを無効にします。 |
+| `--since-days N` | システムのローカル時刻を基準に投稿日を絞り込みます。デフォルトは開始日を含む直近180日間です。`0` で日付による絞り込みを無効にします。 |
 | `--limit N` | 確認するブックマークは最大 N 件です。デフォルトの `0` は件数無制限です。 |
 | `--max-pages N` | 確認するページは最大 N ページです。デフォルトは100ページです。 |
 | `--stop-after-seen N` | 同期済みのブックマークが N 件続いたら停止します。デフォルトは5件で、`0` にすると無効です。 |
@@ -61,6 +65,7 @@ test -f data/config.json || cp config.example.json data/config.json
 | `--fetch-articles` / `--no-fetch-articles` | 外部ページの本文の抽出を切り替えます。デフォルトで有効です。X 記事には影響しません。 |
 | `--download-media` / `--no-download-media` | 画像と動画サムネイルのダウンロードを切り替えます。デフォルトで有効です。 |
 | `--vault-dir PATH` / `--output-dir PATH` | 今回の実行に限り、Obsidian の保管庫またはノートの保存先を上書きします。 |
+| `--attachment-dir PATH` | 今回の添付ファイルの保存先を指定します。`.` はノートと同じフォルダー、空文字列は Obsidian の添付設定に従い、設定がなければノートと同じフォルダーです。 |
 | `--generate-moc` | 月ごとにまとめた `X Bookmarks Index.md` をノートの保存先に生成します。デフォルトでは生成しません。 |
 | `--no-notify` | macOS での失敗通知を無効にします。 |
 | `--verbose` / `-v` | 診断情報を表示します。 |

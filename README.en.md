@@ -9,8 +9,8 @@ xMarks builds on [birdseed](https://github.com/kirozeng/birdseed) to incremental
 ## What's improved over birdseed
 
 - **Original formatting and image placement are preserved.** The layout follows the reading experience of Obsidian Web Clipper. xMarks reads the Draft.js `article.content_state` of X Articles directly and uses UTF-16 offsets to preserve formatting around emoji. It restores heading levels (`#`, `##`, `###`, and so on), **bold**, italics, strikethrough, inline code, numbered and bulleted lists, quotes, and links. It also keeps `MARKDOWN` prompts and code blocks and `TWEET` embeds that `plain_text` would lose. The cover goes at the top; images and captions (`caption`) stay in place. In threads, each image stays with its post, and images from a quoted post stay inside the quote block.
-- **Local attachments can be backed up with your notes.** Images and video thumbnails are saved in reading order under `100-Attachments/images/YYYY-MM/`. xMarks requests the original image first (`name=orig`, equivalent to `:orig`), falling back to the original link if needed. Filenames follow `{noteFileName}-{YYYYMMDD-HHmm}[ sequence number].{ext}`, with the optional part shown in brackets. Notes embed attachments with `![[filename]]`. Only links and thumbnails are kept for videos. MP4 files aren't downloaded, keeping large videos out of Git backups.
-- **Filter by publication date and avoid duplicating manually clipped posts.** By default, xMarks keeps posts published in the last 180 days in Shanghai time, with no item limit. Routine syncs can stop after a run of already synced bookmarks (`--stop-after-seen`). The sync history and the `tweet_id`, `source`, and `tweet_url` fields in the notes directory are used to avoid duplicates, including posts already saved with Obsidian Web Clipper.
+- **Choose where attachments are saved.** Images and video thumbnails are saved in reading order. They can follow Obsidian's attachment rules, sit beside their Markdown notes, or go in a custom directory. xMarks requests the original image first (`name=orig`, equivalent to `:orig`), falling back to the original link if needed. The default filename is `{noteFileName}-{YYYYMMDD-HHmm}[ sequence number].{ext}`, with the optional sequence number in brackets. Notes embed attachments with `![[filename]]`. Only links and thumbnails are kept for videos. MP4 files aren't downloaded, keeping large videos out of Git backups.
+- **Filter by publication date and avoid duplicating manually clipped posts.** By default, xMarks keeps posts published in the last 180 days in your system's local time, with no item limit. Routine syncs can stop after a run of already synced bookmarks (`--stop-after-seen`). The sync history and the `tweet_id`, `source`, and `tweet_url` fields in the notes directory are used to avoid duplicates, including posts already saved with Obsidian Web Clipper.
 - **Retry temporary failures and resume from saved progress.** `XClient` retries temporary network or SSL errors and HTTP 429 or 5xx responses with backoff. Once bookmarks are selected, xMarks fills in and writes each note in full, updating `state.json` immediately. If `TweetDetail` cannot be retrieved for one bookmark, xMarks keeps the original post text and moves on. If the session is no longer valid, it stops. When an X Article already has its full text, xMarks doesn't fetch the text of external links in it.
 - **macOS support and optional daily sync.** Filenames omit supplementary characters and unassigned Unicode code points that can trigger APFS `Errno 92`, without changing the note's `title` property or body. New Markdown files use `0644` permissions. xMarks provides a separate Chrome login, log rotation at 2 MiB, a `launchd` template, and failure notifications.
 - **Consistent note properties, without AI.** YAML frontmatter records the title, original URL, author, post ID, publication and sync times, and engagement counts. Each note receives the `x`, `Twitter`, and `bookmark` tags. xMarks does not use AI to generate summaries, translations, or tags.
@@ -27,7 +27,11 @@ python3 -m venv .venv
 test -f data/config.json || cp config.example.json data/config.json
 ```
 
-In `data/config.json`, set `vault_dir` to the root of your Obsidian vault. If unset, it defaults to `~/Documents/Obsidian Vault`. The default `output_dir` is `00-raw/Clippings`. Relative paths are resolved from the vault root; absolute paths also work. Leave `proxy` empty to use environment variables such as `HTTP_PROXY` and `HTTPS_PROXY`. If none are set, xMarks connects directly.
+In `data/config.json`, set `vault_dir` to the root of your Obsidian vault. If unset, it defaults to `~/Documents/Obsidian Vault`. The default `output_dir` is `Clippings`. Relative paths are resolved from the vault root; absolute paths also work. Leave `proxy` empty to use environment variables such as `HTTP_PROXY` and `HTTPS_PROXY`. If none are set, xMarks connects directly.
+
+Leave `attachment_dir` empty (the default) to use the Custom Attachment Location plugin's settings in `.obsidian/plugins/obsidian-custom-attachment-location/data.json`. If the plugin doesn't specify a folder or is set to follow Obsidian, xMarks uses `attachmentFolderPath` in `.obsidian/app.json`. With no attachment rule, including outside of Obsidian, attachments go beside their Markdown notes.
+
+Set `attachment_dir`, or use `--attachment-dir` for one run, to choose a folder: `.` puts files next to the note, `./assets` puts them in a subfolder of the note's directory, and `Attachments/{YYYY-MM}` groups them by sync month under the vault root. Absolute paths and placeholders such as `{YYYY}`, `{MM}`, `{DD}`, `{YYYY-MM}`, `{note}`, `{{date:YYYY-MM}}`, and `{{noteFileName}}` also work.
 
 ```sh
 ./scripts/login.sh
@@ -52,7 +56,7 @@ The script writes the sync results to `logs/sync.log`. If the log already exceed
 
 | Option | Description |
 | --- | --- |
-| `--since-days N` | Filter by publication date in Shanghai time. Defaults to the last 180 days, including the start date. Use `0` to disable date filtering. |
+| `--since-days N` | Filter by publication date in your system's local time. Defaults to the last 180 days, including the start date. Use `0` to disable date filtering. |
 | `--limit N` | Check at most N bookmarks. Defaults to `0` (no item limit). |
 | `--max-pages N` | Check at most N pages. Defaults to 100. |
 | `--stop-after-seen N` | Stop after N consecutive bookmarks that have already been synced. Defaults to 5; use `0` to disable. |
@@ -61,6 +65,7 @@ The script writes the sync results to `logs/sync.log`. If the log already exceed
 | `--fetch-articles` / `--no-fetch-articles` | Enable or disable text extraction from external pages. On by default; does not affect X Articles. |
 | `--download-media` / `--no-download-media` | Enable or disable downloads of images and video thumbnails. On by default. |
 | `--vault-dir PATH` / `--output-dir PATH` | Override the Obsidian vault or notes directory for this run. |
+| `--attachment-dir PATH` | Override the attachment folder for this run. Use `.` to save beside the note, or an empty string to follow Obsidian's rules and fall back to the note's folder. |
 | `--generate-moc` | Generate `X Bookmarks Index.md`, grouped by month, in the notes directory. Off by default. |
 | `--no-notify` | Disable macOS failure notifications. |
 | `--verbose` / `-v` | Show diagnostic output. |

@@ -9,8 +9,8 @@ xMarks 基于 [birdseed](https://github.com/kirozeng/birdseed) 改造，将自�
 ## 相比 birdseed 的核心提升
 
 - **保留富文本和原文图文顺序**：按 Obsidian Web Clipper 的阅读体验整理版面。直接读取 X Article 的 Draft.js `article.content_state`，按 UTF-16 准确定位 Emoji 前后的格式，还原标题（`#`、`##`、`###` 等）、**加粗**、斜体、删除线、行内代码、有序与无序列表、引用和超链接，也保留 `plain_text` 会丢失的 `MARKDOWN` 提示词及代码块、`TWEET` 嵌入推文。封面置顶，正文图片和图注（`caption`）留在原位，长线程（Thread）的配图跟随各条推文，引用推文的配图留在引用块内。
-- **本地附件可随笔记备份**：图片和视频封面按阅读顺序保存到 `100-Attachments/images/YYYY-MM/`，优先请求原图（`:orig` 对应的 `name=orig`），失败时回退到原链接。文件名为 `{noteFileName}-{YYYYMMDD-HHmm}[ 序号].{ext}`，笔记通过 `![[filename]]` 引用。视频仅保留封面和链接，不下载 MP4，避免大视频文件进入 Git 备份。
-- **按发布时间筛选，并兼容手动剪藏**：默认按上海时间保留最近 180 天发布的内容，不设条数上限。日常同步连续遇到已同步收藏时提前停止（`--stop-after-seen`）。同步记录和笔记目录中的 `tweet_id`、`source`、`tweet_url` 都用于去重，已用 Obsidian Web Clipper 剪藏的同一条推文不会重复写入。
+- **附件位置可选**：图片和视频封面按阅读顺序保存，可跟随 Obsidian 附件规则、与 Markdown 笔记放在同一目录，或使用自定义目录。优先请求原图（`:orig` 对应的 `name=orig`），失败时回退到原链接。默认文件名为 `{noteFileName}-{YYYYMMDD-HHmm}[ 序号].{ext}`，笔记通过 `![[filename]]` 引用。视频仅保留封面和链接，不下载 MP4，避免大视频文件进入 Git 备份。
+- **按发布时间筛选，并兼容手动剪藏**：默认按本机本地时间保留最近 180 天发布的内容，不设条数上限。日常同步连续遇到已同步收藏时提前停止（`--stop-after-seen`）。同步记录和笔记目录中的 `tweet_id`、`source`、`tweet_url` 都用于去重，已用 Obsidian Web Clipper 剪藏的同一条推文不会重复写入。
 - **遇到网络波动可重试，写入进度可恢复**：`XClient` 对临时网络或 SSL 错误，以及 HTTP 429、5xx 退避重试。选出待同步收藏后，逐条补齐内容、完整写入笔记，并立即更新 `state.json`。单条 `TweetDetail` 取不到时保留原推正文并继续；登录失效时停止。已有完整正文的 X Article 不额外抓取外链正文。
 - **兼容 macOS，支持每日自动同步**：文件名过滤可能触发 APFS `Errno 92` 的增补字符和未分配 Unicode 码位，不改变笔记的 `title` 属性或正文。新建 Markdown 文件使用 `0644` 权限。提供独立 Chrome 登录、2 MiB 日志轮转、`launchd` 定时模板和失败通知。
 - **笔记属性固定，不依赖 AI**：笔记开头的 YAML 属性（frontmatter）记录标题、原文链接、作者、推文 ID、发布时间、同步时间和互动计数，固定添加 `x`、`Twitter`、`bookmark` 三个标签。不调用 AI 生成摘要、翻译或标签。
@@ -27,7 +27,11 @@ python3 -m venv .venv
 test -f data/config.json || cp config.example.json data/config.json
 ```
 
-在 `data/config.json` 中把 `vault_dir` 改为你的 Obsidian 仓库根目录。未指定时使用 `~/Documents/Obsidian Vault`。`output_dir` 默认为 `00-raw/Clippings`，相对路径以 Obsidian 仓库为准，也支持绝对路径。`proxy` 留空时使用 `HTTP_PROXY`、`HTTPS_PROXY` 等环境变量，未设置则直连。
+在 `data/config.json` 中把 `vault_dir` 改为你的 Obsidian 仓库根目录。未指定时使用 `~/Documents/Obsidian Vault`。`output_dir` 默认为 `Clippings`，相对路径以 Obsidian 仓库为准，也支持绝对路径。`proxy` 留空时使用 `HTTP_PROXY`、`HTTPS_PROXY` 等环境变量，未设置则直连。
+
+`attachment_dir` 默认留空：xMarks 优先读取 Custom Attachment Location 插件的 `.obsidian/plugins/obsidian-custom-attachment-location/data.json`。插件没有指定目录或设置为跟随 Obsidian 时，使用 `.obsidian/app.json` 的 `attachmentFolderPath`。无附件规则或不是 Obsidian 仓库时，附件与 Markdown 笔记保存在同一目录。
+
+也可以设置 `attachment_dir` 或用 `--attachment-dir` 临时覆盖：`.` 放在笔记同目录，`./assets` 放在笔记目录下的 `assets` 子目录，`Attachments/{YYYY-MM}` 放在仓库下按同步月份分组的目录。也支持绝对路径，以及 `{YYYY}`、`{MM}`、`{DD}`、`{YYYY-MM}`、`{note}`、`{{date:YYYY-MM}}` 和 `{{noteFileName}}` 等占位符。
 
 ```sh
 ./scripts/login.sh
@@ -52,7 +56,7 @@ test -f data/config.json || cp config.example.json data/config.json
 
 | 参数 | 用途 |
 | --- | --- |
-| `--since-days N` | 按上海时间的发布日期筛选，默认最近 180 天，含起始日期。`0` 不按日期筛选。 |
+| `--since-days N` | 按本机本地时间的发布日期筛选，默认最近 180 天，含起始日期。`0` 不按日期筛选。 |
 | `--limit N` | 最多检查 N 条收藏，默认 `0`，不限条数。 |
 | `--max-pages N` | 最多翻 N 页，默认 100 页。 |
 | `--stop-after-seen N` | 连续遇到 N 条已同步收藏时提前停止，默认 5。`0` 禁用。 |
@@ -61,6 +65,7 @@ test -f data/config.json || cp config.example.json data/config.json
 | `--fetch-articles` / `--no-fetch-articles` | 启用或关闭外部网页正文提取，默认启用，不影响 X Article。 |
 | `--download-media` / `--no-download-media` | 启用或关闭图片和视频封面下载，默认启用。 |
 | `--vault-dir PATH` / `--output-dir PATH` | 临时覆盖 Obsidian 仓库位置或笔记目录。 |
+| `--attachment-dir PATH` | 临时覆盖附件目录。`.` 表示与笔记同目录；空字符串表示自动使用 Obsidian 规则，无规则则与笔记同目录。 |
 | `--generate-moc` | 在笔记目录生成按月分组的 `X Bookmarks Index.md`，默认不生成。 |
 | `--no-notify` | 关闭 macOS 失败通知。 |
 | `--verbose` / `-v` | 显示诊断信息。 |

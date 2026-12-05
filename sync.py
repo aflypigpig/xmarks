@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 from xmarks_api import (
-    SHANGHAI, TCO_RE, USER_AGENT, AuthError, DetailUnavailable, SyncError, XClient, build_network,
+    TCO_RE, USER_AGENT, AuthError, DetailUnavailable, SyncError, XClient, build_network,
     cookie_values, is_video_url, merge_detail, needs_detail,
 )
 from xmarks_markdown import body_tweets, entity_map, tweet_blocks
@@ -38,13 +38,13 @@ STATE_PATH = DATA_DIR / "state.json"
 CONFIG_PATH = DATA_DIR / "config.json"
 STORAGE_STATE_PATH = DATA_DIR / "storage_state.json"
 DEFAULT_VAULT = Path.home() / "Documents" / "Obsidian Vault"
-DEFAULT_OUTPUT = Path("00-raw/Clippings")
+DEFAULT_OUTPUT = Path("Clippings")
 MAX_ARTICLE_BYTES = 5 * 1024 * 1024
 SKIP_ARTICLE_DOMAINS = X_DOMAINS | {"t.co", "youtube.com", "youtu.be", "instagram.com", "github.com", "twimg.com"}
 
 
 def local_now():
-    return datetime.now(SHANGHAI)
+    return datetime.now().astimezone()
 
 
 def load_config():
@@ -316,7 +316,8 @@ def _parser():
     parser.add_argument("--cookie", help="手动提供 X Cookie；推荐使用 scripts/login.sh")
     parser.add_argument("--vault-dir", help="Obsidian 仓库根目录")
     parser.add_argument("--output-dir", help="笔记目录，相对路径基于仓库根目录")
-    parser.add_argument("--since-days", type=_nonnegative, help="按发布时间筛选，默认 180；0 不筛选")
+    parser.add_argument("--attachment-dir", help="附件目录，留空时自动关联 Obsidian 附件设置")
+    parser.add_argument("--since-days", type=_nonnegative, help="按本地发布日期筛选，默认 180；0 不筛选")
     parser.add_argument("--limit", type=_nonnegative, default=0, help="最多读取的收藏数，0 不限（默认）")
     parser.add_argument("--max-pages", type=_positive, default=100, help="分页上限，默认 100")
     parser.add_argument("--stop-after-seen", type=_nonnegative, default=5, help="连续遇到多少条已同步收藏后停止，默认 5；0 禁用")
@@ -335,6 +336,9 @@ def run_sync(args):
     config = load_config()
     vault_dir = Path(args.vault_dir or config.get("vault_dir") or DEFAULT_VAULT).expanduser()
     output_dir = vault_dir / Path(args.output_dir or config.get("output_dir") or DEFAULT_OUTPUT).expanduser()
+    attachment_dir = args.attachment_dir if args.attachment_dir is not None else config.get("attachment_dir", "")
+    if not isinstance(attachment_dir, str):
+        raise SyncError("attachment_dir 必须是目录路径或空字符串")
     try:
         since_days = args.since_days if args.since_days is not None else _nonnegative(config.get("since_days", 180))
         synced_at = local_now()
@@ -357,7 +361,7 @@ def run_sync(args):
     wrote = failed = 0
     for item in selected.items:
         _enrich_item(item, client, open_url, args.fetch_articles, cache)
-        written, item_failed = write_notes([item], output_dir, vault_dir, synced_at, media_opener)
+        written, item_failed = write_notes([item], output_dir, vault_dir, synced_at, media_opener, attachment_dir)
         failed += item_failed
         if written:
             wrote += 1

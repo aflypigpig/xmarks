@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ from urllib.request import Request
 
 import yaml
 
-from xmarks_api import SHANGHAI, is_video_url, parse_timestamp
+from xmarks_api import is_video_url, parse_timestamp
 from xmarks_markdown import body_tweets, markdown_url, note_media, render_tweet
 
 
@@ -27,18 +28,31 @@ IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "ima
 MAX_IMAGE_BYTES = 30 * 1024 * 1024
 X_DOMAINS = {"x.com", "twitter.com"}
 MOC_NAME = "X Bookmarks Index.md"
+ATTACHMENT_PLUGIN_SETTINGS = Path("plugins/obsidian-custom-attachment-location/data.json")
+ATTACHMENT_TEMPLATE = re.compile(
+    r"\{\{date:\{\s*momentJsFormat:\s*(['\"])(?P<moment>[^{}]*?)\1\s*\}\}\}"
+    r"|\{\{date:(?P<braced>[^{}]+)\}\}|\$\{date:(?P<legacy>[^{}]+)\}"
+    r"|\{(?P<simple>YYYY-MM|YYYY|MM|DD)\}"
+    r"|(?P<note>\{\{noteFileName\}\}|\$\{(?:notename|noteFileName)\}|\{note\})"
+)
+MOMENT_FORMATS = {"YYYY": "%Y", "YY": "%y", "MM": "%m", "DD": "%d", "HH": "%H", "mm": "%M", "ss": "%S"}
+MOMENT_TOKEN = re.compile(r"\[[^\]]*\]|" + "|".join(MOMENT_FORMATS))
 
 
 def parse_twitter_date(value):
     return parse_timestamp(value).date().isoformat()
 
 
-def sanitize_filename(value):
-    replaced = "".join(
+def _safe_filename_characters(value):
+    return "".join(
         "-" if character in INVALID_FILENAME else character
         for character in unicodedata.normalize("NFC", value or "")
         if ord(character) < 0x1F000 and unicodedata.category(character) not in INVALID_FILENAME_CATEGORIES
     )
+
+
+def sanitize_filename(value):
+    replaced = _safe_filename_characters(value)
     return re.sub(r"\s*-+(?:\s*-+)*\s*", "-", re.sub(r"\s+", " ", replaced)).strip(" -")
 
 
@@ -173,11 +187,88 @@ def _image_key(candidates):
     return original
 
 
-def _save_attachments(item, note, vault_dir, synced_at, open_url, created_paths):
+def _read_attachment_settings(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _setting_text(settings, name, default=""):
+    value = settings.get(name)
+    return value if isinstance(value, str) else default
+
+
+def _expand_attachment_template(template, note, synced_at):
+    def expand(match):
+        if match.lastgroup == "note":
+            return note.stem
+        return MOMENT_TOKEN.sub(
+            lambda token: synced_at.strftime(MOMENT_FORMATS[token[0]]) if token[0] in MOMENT_FORMATS else token[0][1:-1],
+            match[match.lastgroup],
+        )
+
+    return ATTACHMENT_TEMPLATE.sub(expand, template)
+
+
+def _resolve_attachment_folder(rule, note, vault_dir, *, explicit=False):
+    if rule in {"", ".", "./"}:
+        return note.parent
+    if rule == "/" and not explicit:
+        return vault_dir
+    candidate = Path(rule)
+    if explicit:
+        candidate = candidate.expanduser()
+    elif candidate.anchor:
+        return note.parent
+    base = note.parent if rule.startswith("./") else vault_dir
+    folder = base / candidate
+    if explicit:
+        return folder
+    try:
+        resolved = folder.resolve()
+        if resolved.is_relative_to(vault_dir.resolve()):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return note.parent
+
+
+def _attachment_destination(note, vault_dir, synced_at, attachment_dir):
+    default_name = f"{note.stem}-{synced_at:%Y%m%d-%H%M}"
+    if attachment_dir:
+        rule = _expand_attachment_template(attachment_dir, note, synced_at)
+        return _resolve_attachment_folder(rule, note, vault_dir, explicit=True), default_name, " "
+
+    obsidian = vault_dir / ".obsidian"
+    plugin = _read_attachment_settings(obsidian / ATTACHMENT_PLUGIN_SETTINGS)
+    special = _setting_text(plugin, "specialCharacters")
+    replacement = _setting_text(plugin, "specialCharactersReplacement")
+    special_runs = re.compile(f"[{re.escape(special)}]+") if special else None
+
+    def clean(value):
+        if special_runs:
+            value = special_runs.sub(lambda match: replacement, value)
+        return _safe_filename_characters(value)
+
+    rule = _setting_text(plugin, "attachmentFolderPath")
+    if not rule or plugin.get("shouldFollowObsidianAttachmentLocation") is True:
+        rule = _setting_text(_read_attachment_settings(obsidian / "app.json"), "attachmentFolderPath")
+    else:
+        expanded = _expand_attachment_template(rule, note, synced_at)
+        rule = "/".join(part if part in {".", ".."} else clean(part) for part in expanded.split("/"))
+
+    template = _setting_text(plugin, "generatedAttachmentFileName")
+    basename = clean(_expand_attachment_template(template, note, synced_at)).strip().rstrip(" .") if template else ""
+    separator = _safe_filename_characters(_setting_text(plugin, "duplicateNameSeparator", " "))
+    return _resolve_attachment_folder(rule, note, vault_dir), basename or default_name, separator
+
+
+def _save_attachments(item, note, vault_dir, synced_at, open_url, created_paths, attachment_dir):
     if open_url is None:
         return {}
-    folder = vault_dir / "100-Attachments" / "images" / synced_at.strftime("%Y-%m")
-    basename = f"{note.stem}-{synced_at:%Y%m%d-%H%M}"
+    folder, basename, separator = _attachment_destination(note, vault_dir, synced_at, attachment_dir)
     images = {}
     attempted = set()
     counter = 0
@@ -203,7 +294,7 @@ def _save_attachments(item, note, vault_dir, synced_at, open_url, created_paths)
         extension, data = image
         folder.mkdir(parents=True, exist_ok=True)
         while True:
-            suffix = f" {counter}" if counter else ""
+            suffix = f"{separator}{counter}" if counter else ""
             counter += 1
             name = f"{basename}{suffix}.{extension}"
             try:
@@ -283,10 +374,10 @@ def build_note(item, synced_at, images):
     return "\n".join(frontmatter) + "\n\n" + _render_note_body(item, images) + "\n"
 
 
-def write_notes(items, output_dir, vault_dir, synced_at, open_url):
+def write_notes(items, output_dir, vault_dir, synced_at, open_url, attachment_dir=""):
     written = []
     failed = 0
-    synced_at = synced_at.astimezone(SHANGHAI)
+    synced_at = synced_at.astimezone()
     for item in items:
         created_paths = []
         try:
@@ -294,7 +385,7 @@ def write_notes(items, output_dir, vault_dir, synced_at, open_url):
             path = _note_path(output_dir, item)
             if path is None:
                 continue
-            images = _save_attachments(item, path, vault_dir, synced_at, open_url, created_paths)
+            images = _save_attachments(item, path, vault_dir, synced_at, open_url, created_paths, attachment_dir)
             note = build_note(item, synced_at, images)
             _create_note(path, note)
         except Exception as error:
